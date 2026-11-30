@@ -1,4 +1,12 @@
-# Local experiments
+# Experiments
+
+Choose a method and evidence path with [methods.md](methods.md) when the question
+extends beyond a local numeric comparison. That reference covers formal,
+observational, qualitative, simulated and external/laboratory work, including
+structured outcomes, constraints and uncertainty. Its project-native path does
+not require the Git runner. The commands and executable protocol below describe
+the supported **local Git runner path**; they do not turn every investigation
+into a source-code optimization task.
 
 The bundled runner uses Python 3.11 or newer, the Python standard library, and Git. Its command runs on the host with the caller's existing permissions. Inspect the proposed command and its actual effects before executing it; an experiment label does not authorize a production write, cloud job, network operation, or charge.
 
@@ -14,6 +22,11 @@ score or compare candidate performance remain permitted within scope; apply
 the task's counting units and explicit exceptions.
 
 Use a common baseline for paired ablations and a sequential lineage for justified iterative optimization. There is no mandatory experiment tree. Keep post-result revisions explicit and use new runs for changed inputs or protocols.
+
+Follow the [evaluation checks](methods.md#check-the-evaluation-as-well-as-the-candidate)
+when selecting benchmarks or candidates and validating reported measurements.
+Frozen evaluator bytes alone do not establish that its data flow or metric
+measures the intended claim.
 
 For reproduction, record the exact target/version, whether the implementation
 is canonical or a reimplementation, expected measurement and unit, tolerance
@@ -32,6 +45,15 @@ The runner protocol is `.research/protocol.json`. `init` creates a starting prot
 - `data_paths`, snapshot-relative names of committed files whose content must match for a comparison. Include invariant evaluator/helper files as well as data when appropriate; use an empty array when there are none. Directories and external paths are unsupported.
 - `comparability`, project-defined comparison conditions such as split identity and seeds.
 - `budget` with `max_runs` and `timeout_seconds`.
+- Optional `expected_data_sha256` maps any subset of `data_paths` to lowercase
+  SHA-256 values from an identified source. Preparation checks committed archive
+  bytes before allocating a run. A missing declared input or mismatching pin
+  creates an input-failure receipt. On resumption, `reconcile` lists these
+  receipts alongside runs, without charging a launch. Keep the provenance of
+  each expected value.
+- Optional `reference_result` declares the primary metric's expected `value`,
+  nonnegative `absolute_tolerance`, `unit` and `source` before preparation.
+  For example, `{"value": 0, "absolute_tolerance": 0.01, "unit": "m²", "source": "calibration sheet A, row 4"}`.
 
 List files whose content must stay fixed between the baseline and candidate. Keep intentionally changed model configuration, parameters, and implementation out of `data_paths`; their versions are already captured in each source snapshot. Check this separation before the first launch.
 
@@ -65,7 +87,15 @@ example candidates × seeds × folds), compared with remaining launch claims.
 the actual runner result schema. Put numerical expectations/assertions in the
 project's existing check script. The config grants no authorization: inspect
 commands and actual effects before using `preflight --project PATH --run-checks`.
-Without that flag the checks are only described, never executed. These trusted
+The runner validates every check declaration, including duplicate names, before
+starting the first command. A command that fails during execution retains its
+observed status and any available log. Without the flag the checks are only
+described. Use a relative path without a drive prefix, such as `./bin/check.exe`,
+to resolve a tool from the project directory. On Windows, specify an absolute
+path for another drive.
+Bare executable names use platform lookup. If an operating-system error prevents
+collection of a check's exit status, the receipt names the check and records
+a null exit code. These trusted
 foreground commands are not sandboxed or a durable job supervisor. Preserve a
 timeout as unresolved execution; child processes may survive it.
 
@@ -77,6 +107,17 @@ remain in the immutable record ledger. A caught interruption records completed
 checks and blocks reuse of an older passed receipt; the interrupted check's exit
 status and output may be unavailable. No project preflight config means no
 new project-check gate for existing experiments.
+
+Before launch, a prepared run with project checks also consults the latest
+recorded check for its commit, protocol and environment. A failed check for
+that candidate holds the launch before spending its claim. Restore the
+prerequisite and run the project checks again. A successful check with the
+original configuration and fixture allows the same prepared ID to launch.
+The claim records which check authorized launch. Changed check inputs need
+a new preparation. Checks for another candidate
+leave the frozen run available. Earlier completed runs keep their original
+evidence. A historical check lacking the candidate identity can apply to a
+pending run. Repeat the matching check to resolve that uncertainty.
 
 Use an existing Git repository root. Initialize with `init --project PATH`, then establish the explicit inherited-material entry below before experimental edits or launches. `init` reports entry status without silently declaring absence or resolving pending units. Ensure `.research/` is ignored before preparation; the runner reports this requirement and does not change `.gitignore`. Commit the intended source and any ignore-file change after reviewing the diff. `prepare` requires a clean checkout and rejects uncommitted or untracked source changes.
 
@@ -97,6 +138,7 @@ prepare --project PATH --label LABEL --hypothesis TEXT
 run --project PATH --id ID
 inspect --project PATH
 inspect --project PATH --id ID
+verify-result --project PATH --id ID
 compare --project PATH --baseline ID --candidate ID
 ```
 
@@ -166,7 +208,11 @@ file. The reference must come from the relevant history; selecting it is an
 agent responsibility. Whole files are compared by default. For a partial
 obligation, `--reference-range START:END` and `--current-range START:END`
 select zero-based, end-exclusive byte ranges; the current range also selects
-the HEAD content. A failed comparison remains failed until reverified.
+the HEAD content. Each distinct reference path, revision and byte range paired
+with a current path and range is a separate prerequisite, including within
+one note unit. Rechecking the same selections updates their observation.
+Coverage keeps the latest observation in `required_comparison` and lists
+all current observations in `required_comparisons` when a unit has several.
 
 Refresh changed notes with `--note`; earlier text and disposition events are
 retained. Pending or unresolved earlier units remain in coverage until
@@ -183,8 +229,8 @@ coverage, comparison and relevant source-freshness checks. A prepared run
 retains its own immutable entry/review receipt,
 separate from scientific comparability, and validates it against its captured
 source. Revalidate current history before continuing an older prepared run;
-its own source need not equal today's checkout. A newly required protected
-path or exact byte range absent from that run's receipt requires a new
+its own source need not equal today's checkout. A newly required reference
+or current selection absent from that run's receipt requires a new
 preparation. New units sharing an already captured selector can use its
 original frozen comparison; whether that evidence addresses the new
 obligation remains an agent/reviewer judgment. A run prepared before the entry
@@ -204,13 +250,17 @@ every relevant note was selected or understood, that an absence assertion is
 true, or that a final checkpoint preserves every resolution. Entry after an
 experimental edit cannot retroactively satisfy the pre-edit requirement.
 
-`prepare` snapshots committed code using `git archive` and records the protocol, declared data identities, and execution identity in `.research/runs/`. Identical scientific inputs and current reconciliation receipt return an eligible existing run record; inspect its state and use `prepare ... --replicate` only when a fresh repeated trial is intended. Retain the returned run ID. A later change in the working checkout does not change a prepared run's code snapshot.
+`prepare` snapshots committed code using `git archive` and records the protocol, declared data identities, and execution identity in `.research/runs/`. Identical scientific inputs and current reconciliation receipt return an eligible existing run record; inspect its state and use `prepare ... --replicate` only when a fresh repeated trial is intended. Retain the returned run ID. Before returning a reused run, `prepare` verifies its frozen source and input identities. An integrity error preserves the saved run for inspection. A later change in the working checkout does not change a prepared run's code snapshot. Before allocating a run, `prepare` rejects a commit that contains a symlink or submodule anywhere in its tree, including paths outside `data_paths`.
 
 Use complete returned IDs and hashes in notes. For exact-byte restoration, restore the applicable files from the evaluated snapshot as bytes and verify against its hashes; Git/text-mode normalization can change checkout bytes. Run dependent selection or evaluation only after its prerequisite succeeds.
 
 The active protocol's `budget` must match the prepared budget before launch. Changing `max_runs` or `timeout_seconds` requires a new preparation under the active limits; running an older prepared ID will be rejected. The recorded scientific protocol stays frozen. This prelaunch check does not change an already running evaluator's limits.
 
 The source archive does not make undeclared inputs, external services, or host dependencies reproducible. Declare relevant inputs, keep evaluation code inspectable, and document remaining environment assumptions.
+
+A snapshot-local evaluator can read a host setting that changes the meaning of a score while `prepare` returns the same run ID. Pass nonsecret metric choices, such as raw or standardized targets, in the declared command. If the evaluator reads the choice from a versioned configuration file, include that file in `data_paths`. Verify the effective choice from the run that produced each score, including a cached result.
+
+For each run that relies on an evaluator outside the snapshot, record and verify the identities of that evaluator and any external evaluation inputs that the protocol requires to stay fixed. For a cached result, use evidence from the evaluation that produced the score to verify those identities. Matching commands and runner fingerprints do not verify those dependencies. If the evaluator or a required invariant changed, report the runs as incomparable even when `compare` returns `win`. If a required identity cannot be verified, keep the comparison unresolved.
 
 Live Git operations retain the caller's indexed `safe.directory` ownership context while discarding repository-routing overrides. Mixed environment configuration channels or includes are unsupported and produce an error; the runner does not rewrite the caller's Git configuration. Evaluator children still receive no inherited `GIT_*` settings.
 
@@ -253,6 +303,26 @@ The runner is synchronous and is not a durable service. A prompt or skill cannot
 
 ## Compare and decide
 
-Use `compare` only after both executions and their result evidence are complete. It requires matching full protocols, declared file identities, and recorded runtime environments; even a budget-only protocol change makes these runs incomparable. Keep candidate hypotheses in the run's `--hypothesis` field and source changes in Git. Review the baseline/candidate diff to establish that the evaluator and other invariants stayed within the permitted changes. Comparison reports a win only for positive numerical improvement at least as large as the configured absolute threshold. Read the raw metrics and logs, then apply any further scientific gates from the protocol. A threshold win alone is not a significance test.
+Completed-run verification requires the manifest and the launch claim to
+agree on the recorded claim time. Snapshot verification checks the commit
+stored by Git in the ZIP comment against the manifest. It also checks a completed
+run's retained reconciliation against its captured source. Current note and
+reference freshness is checked for preparation or launch. Use inspection for
+recorded execution state and launch budget usage.
+
+`verify-result` rechecks a completed run's snapshot, output and log, then tests
+the observed primary metric against the reference frozen with that run. The
+absolute tolerance includes its endpoints. Arithmetic uses the decimal spellings
+of the numbers retained in the run. For example, 0.4 is within 0.3 ± 0.1.
+The runner retains JSON integers exactly and parses nonintegers as finite
+binary floats. Use a scaled integer with its unit when a decimal requires
+precision beyond that representation. Both `within_tolerance` and
+`outside_tolerance` are completed decisions.
+A missing reference or invalid evidence produces an error. Reading uses no
+launches. Check the evaluated method, input use and units separately. For a
+regeneration claim, record a fresh execution from empty outputs and the
+independent source of the target.
+
+Use `compare` only after both executions and their result evidence are complete. It requires matching full protocols, declared file identities, and recorded runtime environments; even a budget-only protocol change makes these runs incomparable. Keep candidate hypotheses in the run's `--hypothesis` field and source changes in Git. Review the baseline/candidate diff to establish that the evaluator and other invariants stayed within the permitted changes. Comparison reports a win only for positive numerical improvement at least as large as the configured absolute threshold. It applies the threshold to the exact difference of the retained integers or binary float values. The JSON field `absolute_improvement` can round that difference for finite float results. Read the raw metrics and logs, then apply any further scientific gates from the protocol. A threshold win alone is not a significance test.
 
 Keep failed, invalid, and incomparable runs visible. A result that misses the improvement threshold is useful evidence. Stop when the question is answered, the budget is exhausted, or additional execution needs a material decision outside current authorization. Use [evidence.md](evidence.md) to explain the supported conclusion and its limits.

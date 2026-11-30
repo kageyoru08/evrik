@@ -2,7 +2,25 @@
 
 Use available search and reading tools. Keep the search proportional to the question; a focused synthesis does not automatically require an exhaustive review or an experiment.
 
+## Use anonymous or local sources
+
+Follow the skill's [credential-free contract](../SKILL.md#work-without-service-credentials).
+Use a host web tool only when no separate service credentials are required;
+otherwise use anonymously accessible public pages/repositories or existing local
+files. Do not configure a provider, request a key or reuse login cookies to open
+a source. Preserve authentication, payment and quota failures, then try a distinct
+public alternative when one is available. Apply the source/version/access checks
+below to that alternative; an abstract or metadata cannot replace missing methods.
+If live discovery is unavailable, record that gap rather than treating supplied
+links as a completed search. Continue the independent evidence work that is possible.
+
 ## Capture native discovery and reading responses
+
+When live discovery is requested, search the topic. Opening supplied leads
+alone answers a source-reading request. In fallback records retain the actual
+query, date, complete opaque result IDs and coverage. For batched queries
+attribute a result to a particular query only when the response supplies that
+association. Preserve failed or interrupted operations separately.
 
 Use the evidence reference's explicit `--public-web` activation for the
 supported native `webrun` search/open/find route. The synchronous hooks retain
@@ -101,7 +119,72 @@ For useful sources, record enough to find them again: title, authors or organiza
 
 Describe the passages actually inspected. Access to a full-text document does not mean every page was read. Retain brief evidence notes for material claims.
 
+Cite the inspected heading and URL. When pagination matters, verify the
+edition, printed page on the image or footer, and how that numbering maps to
+the PDF viewer or tool index. Label the coordinate used in the citation.
+
+If a conclusion depends on a supplement or repository, open the cited version
+and locate the promised item, such as the scoring rubric, sample selection
+criteria or controller used in the study. Record what the artifact contains
+and leave dependent claims unresolved when the item is missing or differs.
+When a paper links a repository without naming a revision and the default tree
+lacks the promised item, check relevant release tags and branches. Record the
+commit you found and compare its contents with the study before attributing
+results to that edition.
+For a result derived from a table, reconcile the relevant cells with their
+reported margins before using the estimate. For a rounded percentage from a
+single binary count, check that an integer numerator over the stated denominator
+can give that percentage. For a weighted mean or an average across runs, use
+its stated aggregation rule. If several columns describe the same cases, check
+which counts and denominators can reproduce all of those columns together.
+Use each population's own denominator and state which values the source
+confirms. Preserve any discrepancy.
+
+For a batch lookup, give each candidate a unique local ID and retain its title
+and bibliographic identifiers. Before using a returned status, match it to
+exactly one submitted item. For a positive identification, check the returned
+title or bibliographic identifiers against that work, including any documented
+aliases. Keep a conflicting or unconfirmed identity unresolved. Preserve the
+raw response and flag missing, duplicate or ambiguous matches.
+When a curated title and its link identify different works, resolve both.
+Attach notices to the affected work and preserve the erroneous citation as
+observed. A duplicate URL can survive the removal of an entry, so compare
+individual entries across editions.
+
 Check corrections, version differences, and newer evidence when the subject or claim is time-sensitive. A current search date does not make an old finding current. If access is unavailable, identify the missing evidence and continue through accessible primary sources where possible.
+
+When recency determines which sources to read first, use the event for the
+edition at issue, such as its revision or publication of record. Compare times
+as instants and display them in the requested zone when the source offset or
+time zone identifies one unambiguous instant. Keep local times without a zone,
+conflicting timestamps, day-only dates, ranges and proxies at their recorded
+precision. Explain how you scheduled sources whose order is uncertain.
+
+When assessing search coverage, freeze the topic, index, search date and a
+reference set for each field before scoring. Include known relevant works and
+plausible near-misses with independently determined labels. Keep the first
+retrieved set, then record each query expansion and the reason. Report recovered
+positives / known positives and included negatives / known negatives per field.
+If known works guided a query revision, report recovery on those works and on
+any reference set withheld from tuning separately. Report how many unique
+records each query sends to screening.
+Label incomplete reference sets and unjudged records explicitly. When a
+synthesis depends on publication status, check the publisher's record for the
+edition being counted. Record the notice, or the date and scope of the check.
+An index can retain an abstract after withdrawal. Leave status unresolved if
+the record cannot be checked, and retain earlier editions and decisions.
+Verify a correction or withdrawal against its notice and retain the dated
+decision. When a correction bears on a claim, check which result it changes.
+
+When refreshing a corpus, bind reused findings to the edition, claim and
+evidence that supported them. Compare changed editions at the passage, table
+or implementation the finding depends on. If a work leaves the corpus,
+trace which conclusions or tests relied on it and record what still supports
+them. Keep the earlier decision recoverable. Link the assessed copy to a
+fixed revision when available. Follow the installed catalog and its
+machine-readable index from their reader entry points. Compare the claim
+and its displayed limits in each view with the deciding source, including
+later corrections or a discrepancy with the released implementation.
 
 ## Synthesize by claim
 
@@ -120,12 +203,44 @@ qualifiers, and one of **supported**, **partial**, **unsupported**,
 shared words or matching a numeric token is not entailment. After editing a
 claim, revisit its row and affected conclusion. Do not automatically accept an
 empty critic response or a mechanically matching citation.
+Cross-check a consequential total against its component rows and the methods
+that define the population. Report conflicting counts with their locations
+and use a reconciliation only when the source supports it.
+When several confidence estimates describe the same decisions, attribute
+decision accuracy to those decisions. Evaluate each estimate against the
+observed outcomes using the metric for the claim.
+When several people or tools contribute, trace each material action to its own
+input and output, including who encountered a failure and who corrected it.
+For a revised report, compare the starting claims by ID or meaning. Record
+which survived, changed, disappeared or went unassessed alongside the new claims.
+When estimating what fraction of previously supported claims lost support,
+keep that starting set as the denominator and bound the rate if some follow-up
+assessments are missing.
+
+To measure interpretation separately, give the reviewer the same source passages
+for retrieved and missed works after saving the retrieval decisions. Freeze
+independent labels before review. Include a supported claim, a wrong claim
+and one the available passage cannot resolve. Preserve each first verdict,
+its locator, rationale and any abstention. Report wrong acceptances, missed
+support and justified abstentions with denominators, separately from retrieval.
+For a claim about the whole workflow, trace source IDs and actual inputs
+through search, screening and interpretation. Give the number of relevant
+works lost against the stated reference set when available. If a later stage
+received different inputs and its outputs were filtered afterwards, label the
+joined result as a reconstruction and state the assumption needed to reuse it.
+For consequential decisions, an AI reviewer applies the
+[review calibration procedure](methods.md#check-the-evaluation-as-well-as-the-candidate)
+and exposes the source passages, disagreements and final disposition to the user.
 
 Before a consequential conclusion, spend a bounded part of the agreed search
 budget on the strongest plausible alternative or overturning evidence. Specify
 what finding would change the decision and record the result. Solo review is
 sufficient when appropriate; no compulsory critic roster or repeated draft loop
 is required. A failed access or empty search does not strengthen the claim.
+
+When a study supplied a blinded research question, preserve the candidate
+recorded before disclosure. At review, compare its assumptions, result and
+remaining open question with the source study before assessing novelty.
 
 Connect each consequential claim to its supporting source and scope: population or dataset, intervention or method, comparator, metric, and conditions. Preserve distinctions between empirical observations, author interpretations, theoretical arguments, and your own inference. Keep task/source qualifiers and distinct guarantees intact in the conclusion. Attribute each passage to the inspected document/version, not merely to a work it cites.
 
@@ -139,15 +254,15 @@ Use a concise answer with citations near the claims they support. Add a source t
 
 ## Import an existing source response
 
-For Exa, worker or another unsupported automatic capture route, preserve the
+For an already saved anonymous web, local-file or worker response, preserve the
 ordinary completed response with `record source --project ROOT --key SOURCE_KEY
 --input SAVED_RESPONSE --metadata IDENTITY_JSON`. This is an import adapter, not
 native hook capture. The metadata schema is:
 
 ```json
 {
-  "provider": "exa",
-  "call_id": "actual-ordinary-tool-call-id",
+  "provider": "manual",
+  "call_id": null,
   "requested_url": "https://example.org/requested",
   "resolved_url": "https://example.org/actually-read",
   "title": "Title actually returned",
@@ -157,7 +272,7 @@ native hook capture. The metadata schema is:
 }
 ```
 
-`provider` accepts `exa`, `web`, `worker` or `manual`. Unknown identity fields
+`provider` accepts `web`, `worker` or `manual`. Unknown identity fields
 stay null. `expected` may compare `resolved_url`, `title` and `version`; it is
 optional in substance (`{}`), but its key is required. The importer reports
 consistent, mismatching or unreviewed fields and preserves an immutable byte
@@ -174,3 +289,12 @@ saved-copy and record paths in final evidence scope when their contents are
 needed for review.
 
 When recommending an experiment, identify which uncertainty it would resolve and which literature finding motivates it.
+
+For an open research goal, use [methods.md](methods.md) to turn the synthesis
+into competing explanations, a discriminating prediction and a feasible test.
+Record prior-work overlap and contrary findings before calling an idea novel;
+for a mathematical claim, compare the direction of implication, hypotheses,
+quantifiers and domain. An earlier stronger result may already imply the
+candidate even when its formula looks different. A result on a subset only
+settles that subset. Select the method and execution path suited to the evidence. Transfer between
+domains remains a hypothesis until the relevant conditions are checked.

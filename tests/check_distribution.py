@@ -31,7 +31,9 @@ PLUGIN = "plugins/evrik/"
 LEGACY_NAME = "research-lab"
 LEGACY_ID = f"{LEGACY_NAME}@{LEGACY_NAME}"
 PLUGIN_ID = "evrik@evrik"
-VERSION = "1.0.0"
+VERSION = "0.0.1"
+SMALL_ICON = "skills/research/assets/logo-dark.png"
+LARGE_ICON = "skills/research/assets/logo-dark.svg"
 LEGACY_PLUGIN_FILES = {
     ".codex-plugin/plugin.json", "LICENSE", "skills/research/SKILL.md",
     "skills/research/agents/openai.yaml", "skills/research/scripts/research.py",
@@ -41,15 +43,19 @@ LEGACY_PLUGIN_FILES = {
     "hooks/hooks.json", "skills/research/references/parallelism.md",
 }
 PLUGIN_FILES = LEGACY_PLUGIN_FILES | {
-    "skills/research/assets/logo-dark.png", "skills/research/assets/logo-dark.svg",
+    SMALL_ICON, LARGE_ICON,
+    "skills/research/references/methods.md",
 }
 HOOK_COMMAND = 'python3 -X utf8 -B "${CLAUDE_PLUGIN_ROOT}/skills/research/scripts/research.py" evidence hook'
 HOOK_COMMAND_WINDOWS = 'python -X utf8 -B "${CLAUDE_PLUGIN_ROOT}/skills/research/scripts/research.py" evidence hook'
 BASELINE = "d27a243e52effcdee344a5adb03f614554bee608"
+# Public snapshots with the same historical package version and different skill bytes.
+REFRESH_FROM = "d654206ae9555ba5b499bac142e83fa1c7abb577"
+REFRESH_TO = "5297738ebc45c7730f47c21af0e35b9698301cff"
 MARKETPLACE = ".agents/plugins/marketplace.json"
 REPO_FILES = {PLUGIN + name for name in PLUGIN_FILES} | {
     MARKETPLACE, ".gitattributes", ".gitignore", ".github/workflows/ci.yml",
-    "README.md", "BEHAVIOR.md", "MATURITY.md", "LICENSE", "examples/run_demo.py",
+    "README.md", "docs/usage.md", "docs/validation.md", "LICENSE", "examples/run_demo.py",
     "examples/small-regression/.gitignore", "examples/small-regression/data.json",
     "examples/small-regression/evaluate.py", "examples/small-regression/model.json",
     "tests/test_research.py", "tests/check_distribution.py", "tests/fault_driver.py",
@@ -98,7 +104,8 @@ def committed_files(repo, revision):
 
 def payload(files, prefix=PLUGIN, *, expected_files=PLUGIN_FILES):
     values = {name[len(prefix):]: content for name, content in files.items() if name.startswith(prefix)}
-    require(set(values) == expected_files, f"Unexpected plugin inventory: {sorted(set(values) ^ expected_files)}")
+    if expected_files is not None:
+        require(set(values) == expected_files, f"Unexpected plugin inventory: {sorted(set(values) ^ expected_files)}")
     return values
 
 
@@ -127,7 +134,7 @@ def audit_package(repo, revision, report, work):
     require(not git(repo, "status", "--porcelain", "--untracked-files=all").strip(), "A clean committed candidate is required")
     commit, files = committed_files(repo, revision)
     require(commit == git(repo, "rev-parse", "HEAD").decode().strip(), "Check out the candidate commit before auditing")
-    require(REPO_FILES <= set(files) <= REPO_FILES | {"MATURITY.md"},
+    require(set(files) == REPO_FILES,
             f"Package inventory changed; review intended files: {sorted(set(files) ^ REPO_FILES)}")
     checkout = {name: (repo / name).read_bytes() for name in files}
     require(hashes(checkout) == hashes(files), "Checkout bytes differ from committed Git blobs")
@@ -150,6 +157,9 @@ def audit_package(repo, revision, report, work):
     require(manifest.get("hooks") == "./hooks/hooks.json", "Invalid native hook path")
     validate_hooks(plugin["hooks/hooks.json"])
     require(manifest["interface"]["capabilities"] == [], "Unexpected declared capability")
+    for field in ("composerIcon", "logo", "logoDark"):
+        require(manifest["interface"].get(field) in (f"./{SMALL_ICON}", f"./{LARGE_ICON}"),
+                f"Plugin {field} must reference a packaged logo")
     require(len(marketplace["plugins"]) == 1 and marketplace["plugins"][0]["name"] == "evrik", "Expected one plugin")
     require(marketplace["plugins"][0]["source"] == {"source": "local", "path": "./plugins/evrik"}, "Invalid marketplace source")
     require(plugin["LICENSE"] == files["LICENSE"], "Packaged license differs")
@@ -292,6 +302,7 @@ def loader(cli, env, project, installed, work, label, *, research_installed=True
             skills = request(3, "skills/list", {"cwds": [str(project)], "forceReload": True})
             require(len(skills["data"]) == 1, "Unexpected skill response scope")
             entry = skills["data"][0]
+            require(Path(entry["cwd"]).resolve() == project, "Skill listing cwd differs")
             require(not entry["errors"], f"Skill loader errors: {entry['errors']}")
             found = [skill for skill in entry["skills"] if skill.get("pluginId") == plugin_id]
             require(len(found) == (1 if research_installed else 0), "Unexpected research skill count")
@@ -299,14 +310,15 @@ def loader(cli, env, project, installed, work, label, *, research_installed=True
                 require(found[0]["name"] == f"{plugin_id.split('@')[0]}:research" and found[0]["enabled"],
                         "Installed research skill not enabled")
                 require(Path(found[0]["path"]).resolve() == installed / "skills/research/SKILL.md", "Loader used a different skill path")
+                if plugin_id == PLUGIN_ID:
+                    for field, icon in (("iconSmall", SMALL_ICON), ("iconLarge", LARGE_ICON)):
+                        path = found[0]["interface"].get(field)
+                        require(path and Path(path).resolve() == installed / icon, f"Loaded skill {field} differs from its packaged logo")
             require(any(skill.get("pluginId") == "distribution-canary@distribution-canary" and skill["enabled"]
                         for skill in entry["skills"]), "Canary skill disappeared")
             hooks = hook_inventory(request(4, "hooks/list", {"cwds": [str(project)]}), project,
                                    installed, expect_hooks, plugin_id)
             request(5, "thread/unsubscribe", {"threadId": started["thread"]["id"]})
-            return {"thread_id": started["thread"]["id"], "ephemeral": True,
-                    "skill": found[0] if found else None, "loader_errors": entry["errors"],
-                    "hooks": hooks, "model_turns": 0, "process": closure}
         finally:
             process.stdin.close()
             try:
@@ -326,6 +338,11 @@ def loader(cli, env, project, installed, work, label, *, research_installed=True
             closure["exit_code"] = process.returncode
             events.append({"process": dict(closure)})
             (work / f"{label}-app-server.json").write_text(json.dumps(events, indent=2) + "\n", encoding="utf-8")
+    require(closure["termination"] == "stdin_eof" and closure["exit_code"] == 0,
+            f"App-server did not close normally at {label}: {closure}")
+    return {"thread_id": started["thread"]["id"], "ephemeral": True,
+            "skill": found[0] if found else None, "loader_errors": entry["errors"],
+            "hooks": hooks, "model_turns": 0, "process": closure}
 
 
 def native_checks(repo, commit, files, args, report, work):
@@ -448,7 +465,18 @@ def native_checks(repo, commit, files, args, report, work):
     new = payload(files)
     require(json.loads(old[".codex-plugin/plugin.json"])["version"] == "1.0.0", "Baseline version differs")
     require(json.loads(old[".codex-plugin/plugin.json"])["name"] == LEGACY_NAME, "Baseline identity differs")
-    require(baseline != commit and hashes(old) != hashes(new), "Legacy and renamed packages must differ")
+    require(baseline != commit and hashes(old) != hashes(new), "Historical and candidate packages must differ")
+    skill = "skills/research/SKILL.md"
+    refresh_base, earlier_files = committed_files(repo, REFRESH_FROM)
+    earlier = payload(earlier_files, expected_files=None)
+    refresh_target, historical_files = committed_files(repo, REFRESH_TO)
+    historical = payload(historical_files, expected_files=None)
+    previous_manifest = json.loads(earlier[".codex-plugin/plugin.json"])
+    historical_manifest = json.loads(historical[".codex-plugin/plugin.json"])
+    require(previous_manifest["name"] == historical_manifest["name"] == "evrik" and
+            previous_manifest["version"] == historical_manifest["version"] == "1.0.0" and
+            earlier[skill] != historical[skill], "Invalid same-version refresh fixtures")
+    historical_cache = installed.parent / historical_manifest["version"]
     changed = [name for name in sorted(set(old) | set(new)) if old.get(name) != new.get(name)]
     origin = work / "origin.git"
     run(["git", "clone", "--bare", "--no-hardlinks", repo, origin], env=env)
@@ -456,7 +484,8 @@ def native_checks(repo, commit, files, args, report, work):
     run(["git", "--git-dir", origin, "update-ref", "refs/heads/main", baseline], env=env)
     source = "https://distribution.invalid/evrik.git"
     run(["git", "config", "--file", work / "gitconfig", f"url.{origin.as_uri()}.insteadOf", source], env=env)
-    native.update(baseline_commit=baseline, candidate_commit=commit, changed_plugin_files=changed,
+    native.update(baseline_commit=baseline, refresh_baseline_commit=refresh_base, refresh_target_commit=refresh_target,
+                  candidate_commit=commit, changed_plugin_files=changed,
                   added_plugin_files=sorted(set(new) - set(old)), removed_plugin_files=sorted(set(old) - set(new)),
                   baseline_plugin_files=sorted(old), candidate_plugin_files=sorted(new),
                   local_origin=str(origin), source_transport="child-only Git URL rewrite to owned bare file origin")
@@ -469,18 +498,23 @@ def native_checks(repo, commit, files, args, report, work):
     load_at("legacy-installed", old, legacy_cache, LEGACY_ID)
     command("plugin", "remove", LEGACY_ID)
     require(not legacy_cache.exists(), "Legacy plugin cache remains after uninstall")
-    load_at("legacy-removed", {})
+    load_at("legacy-removed", {}, legacy_cache, LEGACY_ID)
     command("plugin", "marketplace", "remove", LEGACY_NAME)
     require(not legacy_marketplace.exists(), "Legacy marketplace checkout remains")
-    run(["git", "--git-dir", origin, "update-ref", "refs/heads/main", commit], env=env)
+    run(["git", "--git-dir", origin, "update-ref", "refs/heads/main", refresh_base], env=env)
     added = command("plugin", "marketplace", "add", source)
     marketplace_root = Path(added["installedRoot"]).resolve()
     command("plugin", "add", PLUGIN_ID)
     migrated_config = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
     require(LEGACY_ID not in migrated_config.get("plugins", {}) and
             LEGACY_NAME not in migrated_config.get("marketplaces", {}), "Legacy configuration remains")
-    state("migrated-B", new)
-    load_at("migrated-B", new)
+    state("migrated-A", earlier, refresh_base, historical_cache)
+    load_at("migrated-A", earlier, historical_cache)
+    run(["git", "--git-dir", origin, "update-ref", "refs/heads/main", refresh_target], env=env)
+    command("plugin", "marketplace", "upgrade", "evrik")
+    state("same-version-refresh", historical, refresh_target, historical_cache)
+    load_at("same-version-refresh", historical, historical_cache)
+    run(["git", "--git-dir", origin, "update-ref", "refs/heads/main", commit], env=env)
     command("plugin", "marketplace", "upgrade", "evrik")
     state("refreshed-B", new)
     native["loader"] = load_at("refreshed-B", new)

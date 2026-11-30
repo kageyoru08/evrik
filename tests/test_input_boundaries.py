@@ -8,7 +8,7 @@ the archive validator, not a claim of resistance to coherent evidence forgery.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from fractions import Fraction
 import hashlib
 import io
@@ -150,6 +150,40 @@ class InputBoundaryTests(unittest.TestCase):
             self.invoke("run", "--id", run_id, expected=2)
             self.assertEqual(self.inventory(), before)
             self.assert_no_execution()
+
+    def test_status_delta_reports_changed_reconciliation_blocker(self):
+        storage = self.project / ".research"
+        name = ".research/history.md"
+        note = self.project / name
+        note.write_bytes(b"First inherited decision requires a disposition.\n")
+        self.invoke("reconcile", "--note", name)
+        pending = self.invoke("status")
+        pending_reason = self.invoke("prepare", "--label", "pending", expected=2)["error"]
+        self.assertIn("unit pending or unresolved", pending_reason)
+        original_snapshot = storage / "status" / (pending["snapshot"] + ".json")
+        original_bytes = original_snapshot.read_bytes()
+
+        note.write_bytes(b"Revised inherited decision requires a disposition.\n")
+        stale_reason = self.invoke("prepare", "--label", "stale", expected=2)["error"]
+        self.assertIn("Stale inherited source", stale_reason)
+        changed = self.invoke("status", "--since", pending["snapshot"])
+        self.assertIn("artifact_integrity", changed["changes"], {
+            "pending_check": pending_reason, "stale_check": stale_reason, "status_delta": changed})
+        self.assertEqual(pending["artifact_integrity"]["issues"], [pending_reason])
+        self.assertEqual(changed["changes"]["artifact_integrity"]["issues"], [stale_reason])
+        self.assertEqual(changed["changes"]["artifact_integrity"]["experiment_artifacts"], "incomplete")
+        self.assertNotEqual(changed["snapshot"], pending["snapshot"])
+        self.assertEqual(self.invoke("status", "--since", changed["snapshot"])["changes"], {})
+
+        refreshed = self.invoke("reconcile", "--note", name)
+        selectors = [argument for unit in refreshed["coverage"] for argument in ("--unit", unit["id"])]
+        self.invoke("reconcile", *selectors, "--disposition", "context", "--rationale", "Classify both notes.")
+        recovered = self.invoke("status", "--since", changed["snapshot"])["changes"]["artifact_integrity"]
+        self.assertEqual(recovered["experiment_artifacts"], "verified")
+        self.assertEqual(recovered["issues"], [])
+        self.assertEqual(original_snapshot.read_bytes(), original_bytes)
+        self.assertEqual(self.invoke("inspect")["runs"], [])
+        self.assert_no_execution()
 
     def test_reconciliation_interrupted_atomic_publication_preserves_previous_evidence(self):
         unit = self.registered_review()
@@ -781,6 +815,130 @@ class InputBoundaryTests(unittest.TestCase):
                 proc.kill()
                 proc.communicate(timeout=5)
 
+    def test_preflight_records_recursion_failures_and_blocks_stale_readiness(self):
+        runner = runpy.run_path(str(RUNNER), run_name="runner_under_test")
+        globals_ = runner["preflight"].__globals__
+        read_json, canonical = runner["read_json"], runner["canonical"]
+        storage = self.project / ".research"
+        path = storage / "preflight.json"
+        config = {"checks": [{"name": "fixture check", "command": ["{python}", "-c", "print('checked')"],
+                              "timeout_seconds": 5}], "required_runs": 1, "result_fixture": None}
+        malformed = {**config, "checks": [*config["checks"], {
+            "name": "invalid check", "command": [["nested argument"]], "timeout_seconds": 5}]}
+        runner["atomic_json"](path, config)
+        pointer = storage / "preflight-latest.json"
+        entries = storage / "records/entries"
+        for phase, issue in (("parse", "JSON decoder"), ("canonicalize", "JSON encoder"),
+                             ("receipt", "Invalid or duplicate preflight check")):
+            with self.subTest(phase=phase):
+                self.assertTrue(self.invoke("preflight", "--run-checks")["ready"])
+                before = pointer.read_bytes()
+                previous_receipt = entries / (json.loads(before)["record_id"] + ".json")
+                previous_bytes = previous_receipt.read_bytes()
+                if phase == "receipt":
+                    runner["atomic_json"](path, malformed)
+                    canonical(malformed)
+
+                def read_config(name, **kwargs):
+                    if phase == "parse" and name == path:
+                        raise RecursionError("Configuration exceeds the JSON decoder depth")
+                    return read_json(name, **kwargs)
+
+                def render(value):
+                    if phase == "canonicalize" and value == config:
+                        raise RecursionError("Configuration exceeds the JSON encoder depth")
+                    if phase == "receipt" and isinstance(value, dict):
+                        record = value.get("value", {})
+                        if record.get("kind") == "preflight" and record["result"].get("configuration") == malformed:
+                            raise RecursionError("Invalid configuration exceeds the receipt envelope depth")
+                    return canonical(value)
+
+                argv = [str(RUNNER), "preflight", "--project", str(self.project), "--run-checks"]
+                output = io.BytesIO()
+                stderr = io.StringIO()
+                with (io.TextIOWrapper(output, encoding="utf-8") as stdout,
+                      patch.dict(globals_, read_json=read_config, canonical=render), patch.object(sys, "argv", argv),
+                      redirect_stdout(stdout), redirect_stderr(stderr)):
+                    code = runner["main"]()
+                    reported = output.getvalue()
+                self.assertEqual(code, 0, {"error": stderr.getvalue(), "old_pointer_retained": pointer.read_bytes() == before})
+                failed = json.loads(reported)
+                self.assertFalse(failed["ready"])
+                self.assertIn(issue, failed["issue"])
+                self.assertEqual(failed["checks"], [])
+                self.assertNotEqual(pointer.read_bytes(), before)
+                failed_receipt = entries / (json.loads(pointer.read_bytes())["record_id"] + ".json")
+                self.assertEqual(json.loads(failed_receipt.read_bytes())["value"]["result"], failed)
+                self.assertEqual(previous_receipt.read_bytes(), previous_bytes)
+                if phase == "receipt":
+                    self.assertNotIn("configuration", failed)
+                    self.assertEqual(failed["binding"]["config"], hashlib.sha256(path.read_bytes()).hexdigest())
+                    runner["atomic_json"](path, config)
+                held = self.invoke("prepare", "--label", "blocked", expected=2)
+                self.assertIn("preflight is missing, failed or stale", held["error"])
+                self.assertEqual(self.invoke("inspect")["runs"], [])
+                self.assert_no_execution()
+
+        self.assertTrue(self.invoke("preflight", "--run-checks")["ready"])
+        run_id = self.prepare("recovered")
+        repaired = self.invoke("inspect", "--id", run_id)
+        self.assertEqual(repaired["preflight_record"], json.loads(pointer.read_bytes())["record_id"])
+        self.assert_no_execution()
+
+    def test_prepare_cannot_attach_preflight_for_a_different_snapshot(self):
+        runner = runpy.run_path(str(RUNNER), run_name="runner_under_test")
+        globals_ = runner["prepare"].__globals__
+        check_preflight = runner["check_preflight"]
+        for changed in ("protocol", "commit"):
+            with self.subTest(changed=changed):
+                self.project = make_project(self.root / changed).resolve()
+                storage = self.project / ".research"
+                protocol_path = storage / "protocol.json"
+                runner["atomic_json"](storage / "preflight.json", {
+                    "checks": [], "required_runs": 1, "result_fixture": None})
+                self.assertTrue(self.invoke("preflight", "--run-checks")["ready"])
+                pointer = storage / "preflight-latest.json"
+                pointer_before = pointer.read_bytes()
+                receipt_path = storage / "records/entries" / (json.loads(pointer_before)["record_id"] + ".json")
+                receipt_before = receipt_path.read_bytes()
+                checked_protocol = protocol_path.read_bytes()
+                if changed == "protocol":
+                    self.protocol(lambda p: p.update(question="An unchecked revision of the question"))
+
+                def edit_during_check(*args, **kwargs):
+                    if changed == "protocol":
+                        protocol_path.write_bytes(checked_protocol)
+                    receipt = check_preflight(*args, **kwargs)
+                    if changed == "commit":
+                        self.commit_file("model.json", '{"method":"linear"}\n')
+                    return receipt
+
+                argv = [str(RUNNER), "prepare", "--project", str(self.project), "--label", changed]
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (patch.dict(globals_, check_preflight=edit_during_check), patch.object(sys, "argv", argv),
+                      redirect_stdout(stdout), redirect_stderr(stderr)):
+                    code = runner["main"]()
+                if code == 0:
+                    run_id = json.loads(stdout.getvalue())["id"]
+                    directory, manifest = runner["read_manifest"](storage, run_id)
+                    with self.assertRaisesRegex(runner["ResearchError"], "does not cover this exact experiment snapshot"):
+                        runner["verify_snapshot"](storage, directory, manifest)
+                self.assertEqual(code, 2, stderr.getvalue() or stdout.getvalue())
+                self.assertIn("changed during prepare" if changed == "commit" else "preflight is missing, failed or stale",
+                              json.loads(stderr.getvalue())["error"])
+                self.assertEqual(protocol_path.read_bytes(), checked_protocol)
+                self.assertEqual(pointer.read_bytes(), pointer_before)
+                self.assertEqual(receipt_path.read_bytes(), receipt_before)
+                self.assertEqual(self.invoke("inspect")["runs"], [])
+                self.assert_no_execution()
+
+                if changed == "commit":
+                    self.assertTrue(self.invoke("preflight", "--run-checks")["ready"])
+                run_id = self.prepare("matching preflight")
+                directory, manifest = runner["read_manifest"](storage, run_id)
+                runner["verify_snapshot"](storage, directory, manifest)
+                self.assert_no_execution()
+
     def numeric_pair(self, baseline, candidate, label):
         ids = []
         for index, value in enumerate((baseline, candidate)):
@@ -810,6 +968,25 @@ class InputBoundaryTests(unittest.TestCase):
                     expected = "win" if exact_gain >= Fraction.from_float(threshold) else "no_improvement"
                     self.assertEqual(Fraction.from_float(result["absolute_improvement"]), exact_gain)
                     self.assertEqual(result["outcome"], expected)
+
+    def test_rounded_float_difference_does_not_control_threshold(self):
+        cases = (
+            # The exact gain is 1 - 2**-54, which rounds up to 1.0.
+            ("maximize", 2.0 ** -54, 1.0, 1.0, 1.0, "no_improvement"),
+            # The exact gain reaches the integer threshold, then rounds down.
+            ("minimize", float(2**53), -1.0, 2**53 + 1, float(2**53), "win"),
+        )
+        for direction, baseline, candidate, threshold, rounded, expected in cases:
+            with self.subTest(direction=direction):
+                self.protocol(lambda protocol: protocol["metric"].update(
+                    direction=direction, min_improvement=threshold,
+                ))
+                baseline_id, candidate_id = self.numeric_pair(baseline, candidate, direction)
+                before = self.inventory()
+                result = self.invoke("compare", "--baseline", baseline_id, "--candidate", candidate_id)
+                self.assertEqual(result["absolute_improvement"], rounded)
+                self.assertEqual(result["outcome"], expected)
+                self.assertEqual(self.inventory(), before)
 
     def test_finite_float_metrics_with_overflowing_difference_reject(self):
         baseline, candidate = self.numeric_pair(sys.float_info.max, -sys.float_info.max, "float-overflow")

@@ -12,6 +12,7 @@ import argparse
 import base64
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from fractions import Fraction
 import hashlib
 import io
 import json
@@ -89,10 +90,10 @@ def path_exists(path: Path) -> bool:
     return True
 
 
-def read_json(path: Path) -> Any:
+def read_json(path: Path, *, raw: bytes | None = None) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_constant,
-                          object_pairs_hook=unique_json_object)
+        text = path.read_text(encoding="utf-8") if raw is None else raw.decode("utf-8")
+        return json.loads(text, parse_constant=reject_constant, object_pairs_hook=unique_json_object)
     except (OSError, ValueError) as exc:
         raise ResearchError(f"Cannot read JSON at {path}: {exc}") from exc
 
@@ -288,7 +289,9 @@ def archive_name(name: str) -> str:
 
 
 def validate_protocol(protocol: Any) -> dict:
-    exact_keys(protocol, set(TEMPLATE), "protocol")
+    optional = {"expected_data_sha256", "reference_result"}
+    present = optional.intersection(protocol) if isinstance(protocol, dict) else set()
+    exact_keys(protocol, set(TEMPLATE) | present, "protocol")
     if type(protocol["schema_version"]) is not int or protocol["schema_version"] != 1:
         raise ResearchError("schema_version must be 1")
     for key in ("name", "question"):
@@ -321,6 +324,21 @@ def validate_protocol(protocol: Any) -> dict:
             raise ResearchError("data_paths must contain canonical relative file names")
     if len({path.casefold() for path in paths}) != len(paths):
         raise ResearchError("data_paths contains duplicates")
+    if "expected_data_sha256" in protocol:
+        pins = protocol["expected_data_sha256"]
+        if not isinstance(pins, dict) or any(
+                name not in paths or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha)
+                for name, sha in pins.items()):
+            raise ResearchError("expected_data_sha256 must map declared data_paths to lowercase SHA-256 digests")
+    if "reference_result" in protocol:
+        reference = protocol["reference_result"]
+        exact_keys(reference, {"source", "unit", "value", "absolute_tolerance"}, "reference_result")
+        for key in ("source", "unit"):
+            if not isinstance(reference[key], str) or not reference[key].strip():
+                raise ResearchError(f"reference_result.{key} must be a nonempty string")
+        finite_number(reference["value"], "reference_result.value")
+        if finite_number(reference["absolute_tolerance"], "reference_result.absolute_tolerance") < 0:
+            raise ResearchError("reference_result.absolute_tolerance must be nonnegative")
     comparison = protocol["comparability"]
     if (not isinstance(comparison, dict) or not comparison
             or any(not isinstance(key, str) or not key.strip() for key in comparison)):
@@ -366,13 +384,16 @@ def snapshot_files(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
     return files
 
 
-def data_evidence(archive: zipfile.ZipFile, files: dict, paths: list[str]) -> list[dict]:
+def data_evidence(archive: zipfile.ZipFile, files: dict, protocol: dict) -> list[dict]:
     result = []
-    for name in paths:
+    pins = protocol.get("expected_data_sha256", {})
+    for name in protocol["data_paths"]:
         if name not in files:
             raise ResearchError(f"Declared data file missing from committed snapshot: {name}")
         with archive.open(files[name]) as stream:
             sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        if name in pins and pins[name] != sha:
+            raise ResearchError(f"Declared data SHA-256 mismatch for {name}: expected {pins[name]}, observed {sha}")
         result.append({"path": name, "sha256": sha, "size_bytes": files[name].file_size})
     return result
 
@@ -408,25 +429,30 @@ def read_manifest(storage: Path, run_id: str) -> tuple[Path, dict]:
 
 
 def ledger(storage: Path) -> dict:
+    runs = safe_path(storage, "runs")
+    needs_claim = {}
+    if path_exists(runs):
+        for directory in runs.iterdir():
+            if directory.is_dir() and RUN_ID.fullmatch(directory.name):
+                _, manifest = read_manifest(storage, directory.name)
+                needs_claim[directory.name] = manifest["status"] != "prepared" or any(
+                    path_exists(safe_path(directory, name)) for name in ("run.log", "result.json")
+                )
+    # Observe execution files before reading claims: a concurrent launch claims first.
     path = safe_path(storage, "launches.json")
     value = read_json(path) if path_exists(path) else {"schema_version": 1, "claims": {}}
     exact_keys(value, {"schema_version", "claims"}, "launch ledger")
     if (type(value["schema_version"]) is not int or value["schema_version"] != 1
             or not isinstance(value["claims"], dict)):
         raise ResearchError("Invalid launch ledger")
-    runs = safe_path(storage, "runs")
-    manifests = {}
-    if path_exists(runs):
-        for directory in runs.iterdir():
-            if directory.is_dir() and RUN_ID.fullmatch(directory.name):
-                _, manifest = read_manifest(storage, directory.name)
-                manifests[directory.name] = manifest
     for run_id in value["claims"]:
-        if run_id not in manifests:
-            raise ResearchError(f"Corrupt launch ledger: claim has missing run evidence: {run_id}")
-    for run_id, manifest in manifests.items():
-        if manifest["status"] != "prepared" and run_id not in value["claims"]:
-            raise ResearchError(f"Corrupt launch ledger: executed run is missing its claim: {run_id}; do not relaunch")
+        if run_id not in needs_claim:
+            if not RUN_ID.fullmatch(run_id) or not safe_path(runs, run_id).is_dir():
+                raise ResearchError(f"Corrupt launch ledger: claim has missing run evidence: {run_id}")
+            read_manifest(storage, run_id)
+    for run_id, execution_evidence in needs_claim.items():
+        if execution_evidence and run_id not in value["claims"]:
+            raise ResearchError(f"Corrupt launch ledger: run with execution evidence is missing its claim: {run_id}; do not relaunch")
     # A prepared manifest with a claim is a valid unresolved crash window.
     return value
 
@@ -447,13 +473,17 @@ def initialize(project: Path, storage: Path) -> dict:
 DISPOSITIONS = {"context", "completed", "unresolved", "unsupported", "independent", "verify"}
 
 
-def review_path(project: Path, name: str) -> Path:
+def review_path_parts(name: str) -> tuple[str, ...]:
     # Allow ordinary ignored notes, but never Git metadata or the generated review.
     if (not isinstance(name, str) or archive_name("content/" + name) != "content/" + name
             or name.endswith("/") or name.split("/")[0].casefold() == ".git"
             or name.casefold().startswith(".research/reconciliation/")):
         raise ResearchError("Reconciliation requires a canonical project-relative source path")
-    return safe_path(project, *PurePosixPath(name).parts)
+    return PurePosixPath(name).parts
+
+
+def review_path(project: Path, name: str) -> Path:
+    return safe_path(project, *review_path_parts(name))
 
 
 def review_bytes(project: Path, name: str) -> bytes:
@@ -583,10 +613,14 @@ def review_state(envelope: Any) -> tuple[dict, list[dict], dict, dict]:
             if (current["origin"]["kind"] != "file" or committed["origin"]["kind"] != "git"
                     or (current["path"], current["range"]) != (committed["path"], committed["range"])):
                 raise ResearchError("Invalid reconciliation current/committed relation")
+            selector = digest([[side["path"], side["range"], side["origin"].get("revision")]
+                               for side in (observation["reference"], current)])
         for unit in event["units"]:
             dispositions[unit] = event
             if observation is not None:
-                comparisons[unit] = observation  # A later label cannot erase a declared prerequisite.
+                required = comparisons.setdefault(unit, {})
+                required.pop(selector, None)
+                required[selector] = observation
     active = {unit["id"]: unit for source in sources.values() for unit in source["units"]}
     for unit_id, unit in known.items():
         if (unit_id in comparisons or unit_id not in dispositions
@@ -620,59 +654,103 @@ def entry_status(envelope: dict | None) -> str:
             else "no_inherited_material_declared")
 
 
-def check_review(project: Path, envelope: dict, *, current: bool) -> dict:
+def check_review(project: Path | None, envelope: dict, *, current: bool) -> dict:
     sources, units, dispositions, comparisons = review_state(envelope)
+    live_project = project if current else None
+
+    def check_path(name: str) -> None:
+        parts = review_path_parts(name)
+        if project is not None:
+            safe_path(project, *parts)
+
     for source in sources.values():
-        review_path(project, source["path"])
-        if current and hashlib.sha256(review_bytes(project, source["path"])).hexdigest() != source["sha256"]:
+        check_path(source["path"])
+        if live_project is not None and hashlib.sha256(
+                review_bytes(live_project, source["path"])).hexdigest() != source["sha256"]:
             raise ResearchError(f"Stale inherited source: {source['path']}; refresh it with reconcile --note")
     checked = set()
     for unit in units:
         event = dispositions.get(unit["id"])
         if event is None or event["disposition"] in {"unresolved", "unsupported"}:
             raise ResearchError(f"Reconciliation unit pending or unresolved: {unit['id']}")
-        observation = comparisons.get(unit["id"])
-        if observation is None or digest(observation) in checked:
-            continue
-        checked.add(digest(observation))
-        if not observation["equal"]:  # review_state computed this relation from the retained bytes.
-            raise ResearchError(f"Reconciliation prerequisite comparison failed: {unit['id']}")
-        for name in ("reference", "current", "committed"):
-            selected = observation[name]
-            review_path(project, selected["path"])
-            if current:
-                revision = ("HEAD" if name == "committed" else selected["origin"].get("revision"))
-                fresh = source_selection(project, selected["path"], selected["range"], revision)
-                if fresh["sha256"] != selected["sha256"]:
-                    raise ResearchError(f"Stale reconciliation {name}: {selected['path']}; record a fresh comparison")
-    return envelope
+        for observation in comparisons.get(unit["id"], {}).values():
+            identity = digest(observation)
+            if identity in checked:
+                continue
+            checked.add(identity)
+            if not observation["equal"]:
+                raise ResearchError(f"Reconciliation prerequisite comparison failed: {unit['id']}")
+            for name in ("reference", "current", "committed"):
+                selected = observation[name]
+                check_path(selected["path"])
+                if live_project is not None:
+                    revision = "HEAD" if name == "committed" else selected["origin"].get("revision")
+                    fresh = source_selection(live_project, selected["path"], selected["range"], revision)
+                    if fresh["sha256"] != selected["sha256"]:
+                        raise ResearchError(f"Stale reconciliation {name}: {selected['path']}; record a fresh comparison")
+    return comparisons
 
 
-def check_review_snapshot(project: Path, envelope: dict, archive: zipfile.ZipFile) -> None:
-    check_review(project, envelope, current=False)
-    _, units, _, comparisons = review_state(envelope)
-    files, checked = snapshot_files(archive), set()
-    for unit in units:
-        observation = comparisons.get(unit["id"])
-        if observation is None or digest(observation) in checked:
-            continue
-        checked.add(digest(observation))
-        selected = observation["committed"]
-        name, span = selected["path"], selected["range"]
-        if name not in files:
-            raise ResearchError(f"Reconciliation protected source missing from prepared snapshot: {name}")
-        raw = archive.read(files[name])
-        if (span is not None and span[1] > len(raw)) or observation_bytes(selected) != (
-                raw if span is None else raw[span[0]:span[1]]):
-            raise ResearchError(f"Reconciliation does not match prepared source: {name}")
+def check_review_snapshot(project: Path | None, envelope: dict, archive: zipfile.ZipFile, files: dict) -> None:
+    comparisons = check_review(project, envelope, current=False)
+    checked = set()
+    for required in comparisons.values():
+        for observation in required.values():
+            selected = observation["committed"]
+            identity = digest(selected)
+            if identity in checked:
+                continue
+            checked.add(identity)
+            name, span = selected["path"], selected["range"]
+            if name not in files:
+                raise ResearchError(f"Reconciliation protected source missing from prepared snapshot: {name}")
+            raw = archive.read(files[name])
+            if (span is not None and span[1] > len(raw)) or observation_bytes(selected) != (
+                    raw if span is None else raw[span[0]:span[1]]):
+                raise ResearchError(f"Reconciliation does not match prepared source: {name}")
 
 
 def reconciliation_coverage(envelope: dict) -> list[dict]:
     sources, units, dispositions, comparisons = review_state(envelope)
     current = {unit["id"] for source in sources.values() for unit in source["units"]}
-    return [{**unit, "disposition": dispositions.get(unit["id"]),
-             "carried_forward": unit["id"] not in current,
-             "required_comparison": comparisons.get(unit["id"])} for unit in units]
+    coverage = []
+    for unit in units:
+        required = list(comparisons.get(unit["id"], {}).values())
+        row = {**unit, "disposition": dispositions.get(unit["id"]), "carried_forward": unit["id"] not in current,
+               "required_comparison": required[-1] if required else None}
+        if len(required) > 1:
+            row["required_comparisons"] = required
+        coverage.append(row)
+    return coverage
+
+
+def resume_state(storage: Path, launches: dict) -> dict:
+    claimed = launches["claims"]
+    state = {"launches": launches, "runs": [], "active_protocol": None}
+    try:
+        protocol = validate_protocol(read_json(safe_path(storage, "protocol.json")))
+        protocol_id = digest(protocol)
+    except (ResearchError, OSError, ValueError, RecursionError) as exc:
+        state["protocol_issue"] = str(exc)
+    else:
+        limit = protocol["budget"]["max_runs"]
+        state["active_protocol"] = {**protocol, "protocol_sha256": protocol_id}
+        state["budget"] = {"max_runs": limit, "used": len(claimed), "remaining": max(0, limit - len(claimed))}
+    try:
+        state["input_failures"] = record_entries(storage, kind="input_failure")
+    except (ResearchError, OSError, ValueError, RecursionError) as exc:
+        state["input_failures"] = None
+        state["input_failure_issue"] = str(exc)
+    runs = safe_path(storage, "runs")
+    if path_exists(runs):
+        for directory in sorted(runs.iterdir()):
+            if directory.is_dir() and RUN_ID.fullmatch(directory.name):
+                _, manifest = read_manifest(storage, directory.name)
+                summary = {key: manifest.get(key) for key in (
+                    "id", "label", "status", "source", "evidence", "hypothesis", "data", "protocol_sha256", "exit_code")}
+                summary["unresolved"] = unresolved_launch(manifest, directory.name in claimed)
+                state["runs"].append(summary)
+    return state
 
 
 def reconcile(project: Path, storage: Path, args: argparse.Namespace) -> dict:
@@ -714,7 +792,7 @@ def reconcile(project: Path, storage: Path, args: argparse.Namespace) -> dict:
         if not record["sources"] and record.get("no_inherited_material") is None:
             if args.unit:
                 raise ResearchError("Register inherited sources with reconcile --note before classifying units")
-            return {"registered": False, "entry_status": "required",
+            return {"registered": False, "entry_status": "required", "runner": resume_state(storage, launches),
                     "guidance": "Before new preparation or launch, select inherited notes with reconcile --note PATH (repeatable), or record the caller's absence assertion with --no-inherited-notes --rationale TEXT. No entry is inferred by inspection."}
         envelope = {"review": record, "sha256": digest(record)}
         sources, units, _, _ = review_state(envelope)
@@ -757,12 +835,7 @@ def reconcile(project: Path, storage: Path, args: argparse.Namespace) -> dict:
         return {"registered": bool(record["sources"]), "entry_status": entry_status(envelope),
                 "machine_verified": False, **envelope,
                 "coverage": coverage,
-                "runner": {"launches": launches, "runs": [
-                    {key: manifest.get(key) for key in ("id", "label", "status", "source", "evidence")}
-                    for _, manifest in (read_manifest(storage, directory.name)
-                        for directory in safe_path(storage, "runs").iterdir()
-                        if directory.is_dir() and RUN_ID.fullmatch(directory.name))
-                ] if path_exists(safe_path(storage, "runs")) else []},
+                "runner": resume_state(storage, launches),
                 "limits": "Entry and dispositions are caller judgments, not machine verification. Coverage is selected text, not proof of completeness or understanding; only retained comparisons compute content equality. Independent units remain unresolved outside this work. Direct shell actions and final-checkpoint completeness are not mediated."}
 
 
@@ -773,10 +846,13 @@ def prepare(project: Path, storage: Path, args: argparse.Namespace) -> dict:
         protocol = validate_protocol(read_json(safe_path(storage, "protocol.json")))
         if git(project, "status", "--porcelain=v1", "--untracked-files=normal"):
             raise ResearchError("Commit or otherwise preserve changes before prepare; the Git tree must be clean")
-        preflight_id = check_preflight(project, storage)
+        commit = git(project, "rev-parse", "HEAD").decode().strip()
+        protocol_id = digest(protocol)
+        runtime = environment()
+        preflight_id = check_preflight(project, storage, {"commit": commit, "protocol": protocol_id,
+                                                          "environment": runtime})
         reconciliation = load_review(storage, required=True)
         check_review(project, reconciliation, current=True)
-        commit = git(project, "rev-parse", "HEAD").decode().strip()
         for record in git(project, "ls-tree", "-r", "-z", commit).split(b"\0"):
             if record.startswith((b"120000 ", b"160000 ")):
                 raise ResearchError("Snapshots containing symlinks or submodules are unsupported")
@@ -791,13 +867,22 @@ def prepare(project: Path, storage: Path, args: argparse.Namespace) -> dict:
                 "archive", "--format=zip", "--output=" + str(archive_path), commit)
             with zipfile.ZipFile(archive_path) as archive:
                 files = snapshot_files(archive)
-                data = data_evidence(archive, files, protocol["data_paths"])
-                check_review_snapshot(project, reconciliation, archive)
+                try:
+                    data = data_evidence(archive, files, protocol)
+                except ResearchError as exc:
+                    try:
+                        receipt = record_append(storage, {"kind": "input_failure", "key": args.label,
+                            "attempt": run_id, "time": utc_now(), "source_commit": commit,
+                            "protocol_sha256": protocol_id, "error": str(exc)})
+                    except (ResearchError, OSError, ValueError, RecursionError) as save_error:
+                        raise ResearchError(f"{exc}. Could not record the input failure: {save_error}") from save_error
+                    raise ResearchError(f"{exc} (input failure receipt {receipt['id']})") from exc
+                check_review_snapshot(project, reconciliation, archive, files)
             if (git(project, "rev-parse", "HEAD").decode().strip() != commit
                     or git(project, "status", "--porcelain=v1", "--untracked-files=normal")):
                 raise ResearchError("Git state changed during prepare; retry after preserving those changes")
             inputs = {"source": {"commit": commit, "archive_sha256": file_digest(archive_path)},
-                      "protocol_sha256": digest(protocol), "data": data, "environment": environment()}
+                      "protocol_sha256": protocol_id, "data": data, "environment": runtime}
             fingerprint = digest(inputs)
             if not args.replicate:
                 for directory in sorted(runs.iterdir()):
@@ -806,6 +891,7 @@ def prepare(project: Path, storage: Path, args: argparse.Namespace) -> dict:
                         if (previous.get("fingerprint") == fingerprint
                                 and previous.get("preflight_record") == preflight_id
                                 and previous.get("reconciliation") == reconciliation):
+                            verify_snapshot(storage, directory, previous)
                             return {"id": previous["id"], "status": previous["status"],
                                     "deduplicated": True, "manifest": str(directory / "manifest.json"),
                                     "guidance": "Use --replicate to allocate an intentional new run."}
@@ -838,7 +924,12 @@ def verify_snapshot(storage: Path, directory: Path, manifest: dict) -> dict:
     if file_digest(archive_path) != manifest.get("source", {}).get("archive_sha256"):
         raise ResearchError("Source archive integrity check failed")
     with zipfile.ZipFile(archive_path) as archive:
-        data = data_evidence(archive, snapshot_files(archive), protocol["data_paths"])
+        files = snapshot_files(archive)
+        if archive.comment != manifest["source"]["commit"].encode("utf-8"):
+            raise ResearchError("Source archive commit does not match the run manifest")
+        data = data_evidence(archive, files, protocol)
+        if manifest["status"] == "completed" and "reconciliation" in manifest:
+            check_review_snapshot(None, manifest["reconciliation"], archive, files)
     if data != manifest.get("data"):
         raise ResearchError("Recorded data identity does not match the snapshot")
     inputs = {key: manifest.get(key) for key in ("source", "protocol_sha256", "data", "environment")}
@@ -851,6 +942,20 @@ def verify_snapshot(storage: Path, directory: Path, manifest: dict) -> dict:
                 or prior["binding"]["environment"] != manifest["environment"]):
             raise ResearchError("Prepared preflight does not cover this exact experiment snapshot")
     return protocol
+
+
+def verify_claim_preflight(storage: Path, manifest: dict, claim: Any) -> dict | None:
+    if not isinstance(claim, dict) or "preflight_record" not in claim:
+        return None
+    launch_check = claim["preflight_record"]
+    if launch_check and launch_check == manifest.get("preflight_record"):
+        return None
+    current = preflight_receipt(storage.parent, storage, launch_check)
+    prepared = preflight_receipt(storage.parent, storage, manifest.get("preflight_record"))
+    if not current["ready"] or current.get("binding") != prepared["binding"]:
+        raise ResearchError("A later project preflight failed or its inputs changed for this snapshot; "
+                            "inspect the recorded check")
+    return current
 
 
 def extract_source(storage: Path, directory: Path) -> Path:
@@ -947,9 +1052,10 @@ def stop_owned_process(process: subprocess.Popen) -> dict:
     return detail
 
 
-def result_evidence(path: Path, primary_metric: str) -> dict:
+def result_evidence(path: Path, primary_metric: str, *, raw: bytes | None = None) -> dict:
     try:
-        raw = path.read_bytes()
+        if raw is None:
+            raw = path.read_bytes()
         result = json.loads(raw.decode("utf-8"), parse_constant=reject_constant,
                             object_pairs_hook=unique_json_object)
     except (OSError, ValueError, RecursionError) as exc:
@@ -970,6 +1076,13 @@ def result_evidence(path: Path, primary_metric: str) -> dict:
     return {"status": "valid", "result_sha256": hashlib.sha256(raw).hexdigest(), "metrics": metrics}
 
 
+def executable_at(executable: str, cwd: Path) -> str:
+    # Windows resolves executable paths before applying the child's cwd.
+    if os.name == "nt" and os.path.dirname(executable):
+        return os.path.abspath(os.path.join(cwd, executable))
+    return executable
+
+
 def execute(project: Path, storage: Path, run_id: str) -> dict:
     process = None
     with project_lock(storage):
@@ -978,7 +1091,17 @@ def execute(project: Path, storage: Path, run_id: str) -> dict:
         if run_id in launches["claims"] or manifest.get("status") != "prepared":
             raise ResearchError("This run already has a launch claim or is not prepared; inspect it. Never relaunch this id.")
         protocol = verify_snapshot(storage, directory, manifest)
-        if path_exists(safe_path(storage, "preflight.json")) and not manifest.get("preflight_record"):
+        prepared_check = manifest.get("preflight_record")
+        claim = {}
+        if prepared_check:
+            target = {"commit": manifest["source"]["commit"], "protocol": manifest["protocol_sha256"],
+                      "environment": manifest["environment"]}
+            launch_check = latest_preflight(storage, target)
+            if not launch_check:
+                raise ResearchError("No project preflight is recorded for this prepared snapshot")
+            claim["preflight_record"] = launch_check
+            verify_claim_preflight(storage, manifest, claim)
+        elif path_exists(safe_path(storage, "preflight.json")):
             raise ResearchError("This run predates project preflight; prepare an attributable snapshot")
         reconciliation = load_review(storage, required=True)
         captured_review = manifest.get("reconciliation")
@@ -991,13 +1114,12 @@ def execute(project: Path, storage: Path, run_id: str) -> dict:
         if reconciliation["review"]["sources"] and not captured_review["review"]["sources"]:
             raise ResearchError("This run predates selected-note registration; preserve it and prepare a new attributable run; use --replicate only for an intentional repeat")
         def protected_selectors(review):
-            _, units, _, comparisons = review_state(review)
-            return {digest({key: comparisons[unit["id"]]["current"][key] for key in ("path", "range")})
-                    for unit in units if unit["id"] in comparisons}
+            _, _, _, comparisons = review_state(review)
+            return {selector for required in comparisons.values() for selector in required}
         if not protected_selectors(reconciliation) <= protected_selectors(captured_review):
             raise ResearchError("Reconciliation declares a new protected selector absent from this prepared receipt; preserve it and prepare a new attributable run; use --replicate only for an intentional repeat")
         with zipfile.ZipFile(directory / "source.zip") as archive:
-            check_review_snapshot(project, captured_review, archive)
+            check_review_snapshot(project, captured_review, archive, snapshot_files(archive))
         active_protocol = validate_protocol(read_json(safe_path(storage, "protocol.json")))
         if active_protocol["budget"] != protocol["budget"]:
             raise ResearchError("Active execution budget differs from this prepared run; prepare a new run under the active budget before launching")
@@ -1012,11 +1134,10 @@ def execute(project: Path, storage: Path, run_id: str) -> dict:
         source = extract_source(storage, directory)
         command = [part.replace("{python}", sys.executable).replace("{result}", str(result_path))
                    for part in protocol["command"]]
-        # Windows resolves executable paths before applying the child's cwd.
-        if os.name == "nt" and os.path.dirname(command[0]):
-            command[0] = os.path.abspath(os.path.join(source, command[0]))
+        command[0] = executable_at(command[0], source)
         launched_at = utc_now()
-        launches["claims"][run_id] = {"claimed_at": launched_at}
+        claim["claimed_at"] = launched_at
+        launches["claims"][run_id] = claim
         atomic_json(safe_path(storage, "launches.json"), launches)
         manifest.update(status="launching", claimed_at=launched_at, command=command,
                         source_directory=source.name, runtime_environment=environment())
@@ -1059,17 +1180,17 @@ def execute(project: Path, storage: Path, run_id: str) -> dict:
         try:
             safe_path(storage, "runs", run_id, "result.json")
             manifest["evidence"] = result_evidence(result_path, protocol["metric"]["name"])
-        except (ResearchError, OSError) as exc:
-            manifest["evidence"] = {"status": "invalid", "reason": str(exc)}
+        except (ResearchError, OSError, KeyboardInterrupt) as exc:
+            manifest["evidence"] = {"status": "invalid", "reason": str(exc) or type(exc).__name__}
     else:
         manifest["evidence"] = {"status": "invalid", "reason": "Execution did not complete successfully"}
     try:
         safe_path(storage, "runs", run_id, "run.log")
         if process is not None or path_exists(log_path):
             manifest["log_sha256"] = file_digest(log_path)
-    except (ResearchError, OSError) as exc:
+    except (ResearchError, OSError, KeyboardInterrupt) as exc:
         # Evidence access failures must not erase an already observed process exit.
-        manifest.setdefault("log_error", str(exc))
+        manifest.setdefault("log_error", str(exc) or type(exc).__name__)
     if "log_error" in manifest and manifest["evidence"]["status"] == "valid":
         manifest["evidence"] = {"status": "invalid", "reason": "Cannot verify execution log: " + manifest["log_error"]}
     atomic_json(safe_path(storage, "runs", run_id, "manifest.json"), manifest)
@@ -1087,26 +1208,92 @@ def unresolved_launch(manifest: dict, claimed: bool) -> bool:
 
 def inspect(storage: Path, run_id: str | None) -> dict:
     with project_lock(storage):
-        launches = ledger(storage)
-        if run_id:
-            _, manifest = read_manifest(storage, run_id)
-            claimed = run_id in launches["claims"]
-            unresolved = unresolved_launch(manifest, claimed)
-            return {**manifest, "launch_claimed": claimed, "unresolved": unresolved,
-                    "guidance": "Recorded state only; unresolved launches need manual reconciliation and must not be retried. Persisted PIDs do not prove liveness."
-                    if unresolved else "Execution status and evidence validity are separate; use compare for the metric decision."}
-        runs = safe_path(storage, "runs")
-        summaries = []
-        if path_exists(runs):
-            for directory in sorted(runs.iterdir()):
-                if directory.is_dir() and RUN_ID.fullmatch(directory.name):
-                    _, manifest = read_manifest(storage, directory.name)
-                    claimed = directory.name in launches["claims"]
-                    summaries.append({"id": directory.name, "label": manifest.get("label"),
-                                      "status": manifest.get("status"), "evidence": manifest.get("evidence"),
-                                      "launch_claimed": claimed,
-                                      "unresolved": unresolved_launch(manifest, claimed)})
-        return {"runs": summaries, "launch_claims_used": len(launches["claims"])}
+        return inspect_locked(storage, run_id)
+
+
+def inspect_locked(storage: Path, run_id: str | None) -> dict:
+    launches = ledger(storage)
+    if run_id:
+        _, manifest = read_manifest(storage, run_id)
+        claimed = run_id in launches["claims"]
+        unresolved = unresolved_launch(manifest, claimed)
+        return {**manifest, "launch_claimed": claimed, "unresolved": unresolved,
+                "guidance": "Recorded state only; unresolved launches need manual reconciliation and must not be retried. Persisted PIDs do not prove liveness."
+                if unresolved else "Execution status and evidence validity are separate; use compare for the metric decision."}
+    runs = safe_path(storage, "runs")
+    summaries = []
+    if path_exists(runs):
+        for directory in sorted(runs.iterdir()):
+            if directory.is_dir() and RUN_ID.fullmatch(directory.name):
+                _, manifest = read_manifest(storage, directory.name)
+                claimed = directory.name in launches["claims"]
+                summaries.append({"id": directory.name, "label": manifest.get("label"),
+                                  "status": manifest.get("status"), "evidence": manifest.get("evidence"),
+                                  "launch_claimed": claimed,
+                                  "unresolved": unresolved_launch(manifest, claimed)})
+    return {"runs": summaries, "launch_claims_used": len(launches["claims"])}
+
+
+def require_completed_run(manifest: dict, claim: Any) -> None:
+    if (manifest["status"] != "completed"
+            or type(manifest.get("exit_code")) is not int or manifest["exit_code"] != 0
+            or manifest["evidence"].get("status") != "valid"):
+        raise ResearchError(f"Run is incomplete or has invalid evidence: {manifest['id']}")
+    claimed_at = manifest.get("claimed_at")
+    if (not isinstance(claim, dict) or not isinstance(claimed_at, str) or not claimed_at
+            or claim.get("claimed_at") != claimed_at):
+        raise ResearchError(f"Completed run does not match its recorded launch claim: {manifest['id']}")
+
+
+def verify_completed_evidence(directory: Path, manifest: dict, protocol: dict,
+                              *, file_hashes: dict[str, str | None] | None = None) -> None:
+    if manifest.get("runtime_environment") != manifest.get("environment"):
+        raise ResearchError("Run runtime does not match its prepared environment")
+    result = safe_path(directory, "result.json")
+    metric = protocol["metric"]["name"]
+    observed = result_evidence(result, metric)
+    recorded = manifest["evidence"]
+    # The primary metric's JSON number type determines the comparison rules.
+    if observed != recorded or type(observed["metrics"][metric]) is not type(recorded["metrics"][metric]):
+        raise ResearchError(f"Result evidence changed after completion: {manifest['id']}")
+    # Python equality permits True == 1, including in secondary metrics.
+    for name, value in recorded["metrics"].items():
+        finite_number(value, f"recorded metrics.{name}")
+    if file_hashes is None:
+        log = safe_path(directory, "run.log")
+        log_sha256 = file_digest(log) if log.is_file() else None
+    else:
+        log_sha256 = file_hashes["run.log"]
+    if log_sha256 is None or log_sha256 != manifest.get("log_sha256"):
+        raise ResearchError(f"Log evidence changed after completion: {manifest['id']}")
+
+
+def verified_protocol(storage: Path, directory: Path, manifest: dict, claims: dict) -> dict:
+    claim = claims.get(manifest["id"])
+    require_completed_run(manifest, claim)
+    protocol = verify_snapshot(storage, directory, manifest)
+    verify_claim_preflight(storage, manifest, claim)
+    verify_completed_evidence(directory, manifest, protocol)
+    return protocol
+
+
+def verify_result(storage: Path, run_id: str) -> dict:
+    with project_lock(storage):
+        directory, manifest = read_manifest(storage, run_id)
+        protocol = verified_protocol(storage, directory, manifest, ledger(storage)["claims"])
+        if "reference_result" not in protocol:
+            raise ResearchError("No reference_result was declared in this run's frozen protocol")
+        reference = protocol["reference_result"]
+        metric = protocol["metric"]["name"]
+        observed = manifest["evidence"]["metrics"][metric]
+        # Use the decimal values printed in the frozen records, including at the endpoints.
+        difference = abs(Fraction(str(observed)) - Fraction(str(reference["value"])))
+        tolerance = Fraction(str(reference["absolute_tolerance"]))
+        return {"id": run_id, "metric": metric, "observed": observed, "reference_result": reference,
+                "outcome": "within_tolerance" if difference <= tolerance else "outside_tolerance",
+                "protocol_sha256": manifest["protocol_sha256"], "source": manifest["source"], "data": manifest["data"],
+                "result_sha256": manifest["evidence"]["result_sha256"],
+                "scope": "Numeric agreement for the declared primary metric. Assess data use, method and independent replication separately."}
 
 
 def compare(storage: Path, baseline_id: str, candidate_id: str) -> dict:
@@ -1116,23 +1303,7 @@ def compare(storage: Path, baseline_id: str, candidate_id: str) -> dict:
         launches = ledger(storage)
         pair = [read_manifest(storage, run_id) for run_id in (baseline_id, candidate_id)]
         for directory, manifest in pair:
-            if (manifest.get("status") != "completed" or type(manifest.get("exit_code")) is not int
-                    or manifest["exit_code"] != 0
-                    or manifest.get("evidence", {}).get("status") != "valid"
-                    or manifest["id"] not in launches["claims"]):
-                raise ResearchError(f"Run is incomplete or has invalid evidence: {manifest['id']}")
-            protocol = verify_snapshot(storage, directory, manifest)
-            if manifest.get("runtime_environment") != manifest.get("environment"):
-                raise ResearchError("Run runtime does not match its prepared environment")
-            result = safe_path(storage, "runs", manifest["id"], "result.json")
-            if result_evidence(result, protocol["metric"]["name"]) != manifest["evidence"]:
-                raise ResearchError(f"Result evidence changed after completion: {manifest['id']}")
-            # Python equality permits True == 1, including in secondary metrics.
-            for name, value in manifest["evidence"]["metrics"].items():
-                finite_number(value, f"recorded metrics.{name}")
-            log = safe_path(storage, "runs", manifest["id"], "run.log")
-            if file_digest(log) != manifest.get("log_sha256"):
-                raise ResearchError(f"Log evidence changed after completion: {manifest['id']}")
+            verified_protocol(storage, directory, manifest, launches["claims"])
         baseline, candidate = pair[0][1], pair[1][1]
         for key in ("protocol_sha256", "data", "environment"):
             if baseline[key] != candidate[key]:
@@ -1140,21 +1311,25 @@ def compare(storage: Path, baseline_id: str, candidate_id: str) -> dict:
         metric = baseline["protocol"]["metric"]
         old = finite_number(baseline["evidence"]["metrics"][metric["name"]], "baseline metric")
         new = finite_number(candidate["evidence"]["metrics"][metric["name"]], "candidate metric")
+        left, right = (old, new) if metric["direction"] == "minimize" else (new, old)
+        threshold = metric["min_improvement"]
         try:
             if isinstance(old, int) != isinstance(new, int):
                 integer = old if isinstance(old, int) else new
                 if int(float(integer)) != integer:
                     raise ResearchError("Mixed integer/float metrics require an exactly float-representable integer")
-            improvement = finite_number(old - new if metric["direction"] == "minimize" else new - old,
-                                        "metric improvement")
+            improvement = finite_number(left - right, "metric improvement")
         except OverflowError as exc:
             raise ResearchError("Metric improvement exceeds the supported mixed float/integer range") from exc
-        win = improvement > 0 and improvement >= metric["min_improvement"]
+        exact_improvement = Fraction(left) - Fraction(right)
+        win = exact_improvement > 0 and exact_improvement >= threshold
         return {"baseline": baseline_id, "candidate": candidate_id, "metric": metric["name"],
                 "direction": metric["direction"], "baseline_value": old, "candidate_value": new,
-                "absolute_improvement": improvement, "min_improvement": metric["min_improvement"],
+                "absolute_improvement": improvement, "min_improvement": threshold,
                 "outcome": "win" if win else "no_improvement",
-                "scope": "Primary-metric decision only; scientific validity requires the declared research protocol."}
+                "scope": ("Primary-metric decision uses the exact stored numbers. "
+                          "The reported floating-point improvement can be rounded. "
+                          "Scientific validity requires the declared research protocol.")}
 
 
 EVIDENCE_LIMIT = 262144
@@ -1482,7 +1657,9 @@ def evidence_reader_progress(directory: Path, activation: dict, reader: str, rec
     present = {match["index"] for match in matches}
     # A complete set without its aggregate can be repaired by an explicit local reread.
     next_index = next((index for index in range(len(frames)) if index not in present), 0)
-    command = None if aggregate_matched else evidence_reader_command(activation, reader, receipt_id, next_index)
+    command = None
+    if not aggregate_matched and activation.get("state") != "closed":
+        command = evidence_reader_command(activation, reader, receipt_id, next_index)
     return {"matched_pages": len(matches), "total_pages": len(frames),
             "reused_pages": sum("reused_from" in match for match in matches), "next_command": command,
             "remaining_pages": len(frames) - len(matches),
@@ -1613,24 +1790,31 @@ def evidence_reader_activation(project: Path, directory: Path, session_id: str, 
     return state["activations"][-1] if state else None
 
 
-def evidence_dependencies(project: Path, storage: Path, experiment: bool) -> dict:
+def evidence_dependencies(project: Path, storage: Path, experiment: bool, *, input_failures: list[dict] | None = None) -> dict:
     if not experiment:
         return {"experiment_attached": False, "ready": True}
     project_paths(str(project))  # Existing Git contract; no discovery for literature.
-    validate_protocol(read_json(safe_path(storage, "protocol.json")))
+    protocol = validate_protocol(read_json(safe_path(storage, "protocol.json")))
     review = load_review(storage, required=True)
-    result = {"experiment_attached": True, "ready": True, "reconciliation": review,
+    result = {"experiment_attached": True, "ready": True, "active_protocol": protocol, "reconciliation": review,
               "coverage": reconciliation_coverage(review), "launches": ledger(storage), "runs": []}
+    if input_failures is None:
+        input_failures = record_entries(storage, kind="input_failure")
+    if input_failures:
+        result["input_failures"] = input_failures
     try:
         check_review(project, review, current=True)
     except ResearchError as exc:
         result.update(ready=False, reconciliation_issue=str(exc))
     runs = safe_path(storage, "runs")
+    claims = result["launches"]["claims"]
     for directory in sorted(runs.iterdir()) if path_exists(runs) else []:
         if not directory.is_dir() or not RUN_ID.fullmatch(directory.name):
             continue
         _, manifest = read_manifest(storage, directory.name)
-        unresolved = unresolved_launch(manifest, directory.name in result["launches"]["claims"])
+        claimed = directory.name in claims
+        claim = claims.get(directory.name)
+        unresolved = unresolved_launch(manifest, claimed)
         files = {name: file_digest(safe_path(directory, name)) if safe_path(directory, name).is_file() else None
                  for name in ("manifest.json", "source.zip", "result.json", "run.log")}
         run = {"manifest": manifest, "files": files, "unresolved": unresolved}
@@ -1638,10 +1822,12 @@ def evidence_dependencies(project: Path, storage: Path, experiment: bool) -> dic
             protocol = verify_snapshot(storage, directory, manifest)
             if manifest.get("preflight_record"):
                 run["preflight"] = preflight_receipt(project, storage, manifest["preflight_record"])
-            if manifest["status"] == "completed" and (
-                    result_evidence(safe_path(directory, "result.json"), protocol["metric"]["name"]) != manifest["evidence"]
-                    or files["run.log"] != manifest.get("log_sha256")):
-                raise ResearchError("Completed run evidence changed")
+            release = verify_claim_preflight(storage, manifest, claim)
+            if release:
+                run["launch_preflight"] = release
+            if manifest["status"] == "completed":
+                require_completed_run(manifest, claim)
+                verify_completed_evidence(directory, manifest, protocol, file_hashes=files)
         except (ResearchError, OSError, ValueError, zipfile.BadZipFile) as exc:
             run["evidence_issue"] = str(exc)
             result["ready"] = False
@@ -2256,7 +2442,7 @@ def evidence_reader_current(project: Path, storage: Path, directory: Path, activ
         if (activation["latest_readback"] != receipt_id
                 or bundle.get("scope_version") != activation.get("scope_version")
                 or (activation.get("reader_transport") != "stream-v2"
-                    and bundle.get("snapshot") != evidence_snapshot(project, storage, directory, activation))):
+                    and digest(bundle.get("snapshot")) != digest(evidence_snapshot(project, storage, directory, activation)))):
             raise ResearchError("Reader snapshot changed; preserve it and explicitly read back current evidence")
     elif bundle.get("capture") is not None:
         _, captures = evidence_captures(project, directory, activation)
@@ -2298,7 +2484,7 @@ def evidence_status(project: Path, storage: Path, directory: Path, activation: d
             bundle = evidence_read(safe_path(directory, f"readback-{receipt_id}.json"))
             if digest(bundle) != receipt_id or bundle.get("generation") != activation["id"]:
                 raise ResearchError("Readback receipt identity mismatch")
-            result["fresh"] = (bundle["snapshot"] == snapshot
+            result["fresh"] = (digest(bundle["snapshot"]) == digest(snapshot)
                                and bundle.get("scope_version") == activation.get("scope_version")
                                and activation["handler_sha256"] == file_digest(Path(__file__)))
             match = safe_path(directory, f"matched-{receipt_id}.json")
@@ -2362,9 +2548,9 @@ def evidence_action(args: argparse.Namespace) -> dict:
             raise ResearchError("Public web activation requires --record equal to one declared --artifact")
         if args.record is not None and not args.public_web:
             raise ResearchError("--record requires --public-web")
-        if args.experiment:
-            evidence_dependencies(project, storage, True)
-        directory.mkdir(parents=True, exist_ok=True)
+        if args.experiment and not storage.is_dir():
+            raise ResearchError("Experiment evidence requires an initialized research project")
+        storage.mkdir(exist_ok=True)
     elif not path_exists(safe_path(directory, "session.json")):
         return {"status": "not_activated", "ready_to_close": False, "semantic_review_verified": False}
     with project_lock(storage):
@@ -2386,6 +2572,9 @@ def evidence_action(args: argparse.Namespace) -> dict:
         state = evidence_session(project, directory, session_id)
         activation = state["activations"][-1] if state else None
         if args.operation == "activate":
+            if args.experiment:
+                evidence_dependencies(project, storage, True)
+            directory.mkdir(parents=True, exist_ok=True)
             boundary = {"artifacts": sorted(set(args.artifact)), "public_web": args.public_web,
                         "experiment": args.experiment, "handler_sha256": file_digest(Path(__file__)), "record": args.record}
             if args.transport in STREAM_TRANSPORTS:
@@ -2495,7 +2684,7 @@ def evidence_action(args: argparse.Namespace) -> dict:
                     if (saved.get("scope_version") == activation["scope_version"] and (
                             (activation.get("reader_transport") == "stream-v2"
                              and evidence_pending_pages(directory, activation["latest_readback"], saved))
-                            or saved["snapshot"] == evidence_snapshot(project, storage, directory, activation))):
+                            or digest(saved["snapshot"]) == digest(evidence_snapshot(project, storage, directory, activation)))):
                         bundle = saved
                 if bundle is None:
                     bundle = evidence_stream_bundle(project, storage, directory, activation)
@@ -2995,15 +3184,21 @@ def record_ids(storage: Path) -> list[str]:
         raise ResearchError("Invalid record ledger identity")
     if len(set(ids)) != len(ids):
         raise ResearchError("Duplicate record ledger identity")
+    folder = safe_path(storage, "records", "entries")
+    saved = {path.name[:-5] for path in folder.iterdir() if path.name.endswith(".json")} if path_exists(folder) else set()
+    if set(ids) != saved:
+        raise ResearchError("Incomplete record ledger differs from saved entries; preserve evidence and reconcile manually")
     return ids
 
 
-def record_entries(storage: Path) -> list[dict]:
+def record_entries(storage: Path, *, kind: str | None = None) -> list[dict]:
     entries = []
     for identity in record_ids(storage):
         value = evidence_read(safe_path(storage, "records", "entries", identity + ".json"))
         if digest(value) != identity:
             raise ResearchError("Record identity mismatch")
+        if kind is not None and value.get("kind") != kind:
+            continue
         for asset in value.get("assets", []):
             path = safe_path(storage, "records", "objects", asset["sha256"])
             if file_digest(path) != asset["sha256"] or path.stat().st_size != asset["bytes"]:
@@ -3028,8 +3223,8 @@ def record_append(storage: Path, value: dict) -> dict:
 
 def source_metadata(value: dict) -> dict:
     exact_keys(value, {"provider", "call_id", "requested_url", "resolved_url", "title", "version", "access", "expected"}, "source metadata")
-    if not isinstance(value["provider"], str) or value["provider"] not in {"exa", "web", "worker", "manual"}:
-        raise ResearchError("Source provider must be exa, web, worker, or manual")
+    if not isinstance(value["provider"], str) or value["provider"] not in {"web", "worker", "manual"}:
+        raise ResearchError("Source provider must be web, worker, or manual")
     for key in ("call_id", "title", "version", "access"):
         if value[key] is not None and (not isinstance(value[key], str) or not value[key].strip()):
             raise ResearchError(f"Invalid source {key}")
@@ -3037,7 +3232,11 @@ def source_metadata(value: dict) -> dict:
         if value[key] is not None:
             if not isinstance(value[key], str) or re.search(r"[\s\x00-\x1f\x7f]", value[key]):
                 raise ResearchError("Source URL identity must be a string without whitespace or controls, or null")
-            parsed = urlsplit(value[key])
+            try:
+                parsed = urlsplit(value[key])
+                parsed.port  # urlsplit validates port syntax and range lazily.
+            except ValueError as exc:
+                raise ResearchError("Invalid source URL identity") from exc
             if (parsed.scheme not in {"http", "https"} or not parsed.hostname
                     or parsed.username is not None or parsed.password is not None):
                 raise ResearchError("Source URLs must be public HTTP(S) identities without credentials")
@@ -3055,6 +3254,15 @@ def source_metadata(value: dict) -> dict:
             "provenance": "caller-supplied metadata and imported ordinary tool output"}
 
 
+def review_roster_error(reviewers: list[str]) -> str | None:
+    if (not isinstance(reviewers, list) or not reviewers
+            or any(not isinstance(actor, str) or not actor.strip() for actor in reviewers)):
+        return "Reviewers must have nonempty identities"
+    if len({actor.strip() for actor in reviewers}) != len(reviewers):
+        return "A frozen review packet needs unique reviewer identities after trimming surrounding whitespace"
+    return None
+
+
 def record_action(args: argparse.Namespace) -> dict:
     project, storage = evidence_paths(args.project)
     storage.mkdir(exist_ok=True)
@@ -3062,15 +3270,14 @@ def record_action(args: argparse.Namespace) -> dict:
         raise ResearchError("A record needs a nonempty key")
     if args.operation in {"freeze", "review"}:
         reviewers = args.reviewer if args.operation == "freeze" else [args.reviewer]
-        if not reviewers or any(not isinstance(actor, str) or not actor.strip() for actor in reviewers):
-            raise ResearchError("Reviewers must have nonempty identities")
+        issue = review_roster_error(reviewers)
+        if issue:
+            raise ResearchError(issue)
     with project_lock(storage):
         entries = record_entries(storage)
         by_id = {item["id"]: item for item in entries}
         value = {"kind": args.operation, "key": args.key}
         if args.operation == "freeze":
-            if not args.reviewer or len(set(args.reviewer)) != len(args.reviewer):
-                raise ResearchError("A frozen review packet needs unique required reviewer identities")
             value.update(assets=record_assets(project, storage, sorted(set(args.artifact))), reviewers=args.reviewer)
         elif args.operation in {"save", "source", "review"}:
             value["assets"] = record_assets(project, storage, [args.input])
@@ -3102,30 +3309,37 @@ def preflight(project: Path, storage: Path, run_checks: bool = False) -> dict:
     try:
         project_paths(str(project))
         result["git_compatible"] = True
+        binding = {"commit": git(project, "rev-parse", "HEAD").decode().strip(),
+                   "environment": result["environment"]}
+        result["binding"] = binding
+        configuration = safe_path(storage, "preflight.json")
+        configured = path_exists(configuration)
+        result["configuration_present"] = configured
+        if not configured:
+            result["project_checks"] = "not_configured"
         protocol = validate_protocol(read_json(safe_path(storage, "protocol.json")))
+        binding["protocol"] = digest(protocol)
         remaining = protocol["budget"]["max_runs"] - len(ledger(storage)["claims"])
         result["remaining_runs"] = remaining
         result["clean_tree"] = not bool(git(project, "status", "--porcelain=v1", "--untracked-files=normal"))
         result["storage_ignored"] = ignored(project)
-        configuration = safe_path(storage, "preflight.json")
-        if not path_exists(configuration):
-            result.update(ready=result["clean_tree"] and result["storage_ignored"] and remaining > 0,
-                          project_checks="not_configured")
+        if not configured:
+            del result["binding"]
+            result["ready"] = result["clean_tree"] and result["storage_ignored"] and remaining > 0
             return result
-        config = read_json(configuration)
+        config_bytes = configuration.read_bytes()
+        config = read_json(configuration, raw=config_bytes)
         exact_keys(config, {"checks", "required_runs", "result_fixture"}, "preflight configuration")
         if type(config["required_runs"]) is not int or config["required_runs"] < 0 or not isinstance(config["checks"], list):
             raise ResearchError("Preflight requires a nonnegative derived run budget and an explicit checks list")
         result["budget_valid"] = config["required_runs"] <= remaining
         fixture = evidence_artifact(project, config["result_fixture"]) if config["result_fixture"] is not None else None
-        binding = {"commit": git(project, "rev-parse", "HEAD").decode().strip(), "protocol": digest(protocol),
-                   "config": file_digest(configuration), "fixture": file_digest(fixture) if fixture else None,
-                   "environment": result["environment"]}
-        result["binding"] = binding
+        fixture_bytes = fixture.read_bytes() if fixture is not None else None
+        binding.update(config=hashlib.sha256(config_bytes).hexdigest(),
+                       fixture=hashlib.sha256(fixture_bytes).hexdigest() if fixture_bytes is not None else None)
         canonical(config)  # Reject non-finite parsed numbers before embedding them in a failure receipt.
-        result["configuration"] = config
-        if fixture:
-            result["fixture"] = result_evidence(fixture, protocol["metric"]["name"])
+        if fixture is not None:
+            result["fixture"] = result_evidence(fixture, protocol["metric"]["name"], raw=fixture_bytes)
         names = set()
         if config["checks"]:
             result["readiness_scope"] = "runner_prerequisites_and_declared_project_checks"
@@ -3137,21 +3351,27 @@ def preflight(project: Path, storage: Path, run_checks: bool = False) -> dict:
                     or finite_number(check["timeout_seconds"], "check timeout") <= 0):
                 raise ResearchError("Invalid or duplicate preflight check")
             names.add(check["name"])
+        result["configuration"] = config
+        for check in config["checks"]:
             if not run_checks:
                 result["checks"].append({"name": check["name"], "status": "not_run"})
                 continue
             started = time.monotonic()
             command = [arg.replace("{python}", sys.executable) for arg in check["command"]]
             try:
+                command[0] = executable_at(command[0], project)
                 completed = subprocess.run(command, cwd=project, shell=False, capture_output=True,
                                            timeout=check["timeout_seconds"])
                 output, code = completed.stdout + completed.stderr, completed.returncode
                 status = "passed" if code == 0 else "failed"
             except subprocess.TimeoutExpired as exc:
                 output, code, status = (exc.stdout or b"") + (exc.stderr or b""), None, "timeout"
-            except KeyboardInterrupt:
-                result["checks"].append({"name": check["name"], "status": "interrupted", "exit_code": None,
+            except (OSError, KeyboardInterrupt) as exc:
+                status = "interrupted" if isinstance(exc, KeyboardInterrupt) else "error"
+                result["checks"].append({"name": check["name"], "status": status, "exit_code": None,
                                          "elapsed_seconds": time.monotonic() - started})
+                if isinstance(exc, OSError):
+                    result["project_checks"] = "failed"
                 raise
             checked = {"name": check["name"], "status": status, "exit_code": code,
                        "elapsed_seconds": time.monotonic() - started}
@@ -3178,7 +3398,7 @@ def preflight(project: Path, storage: Path, run_checks: bool = False) -> dict:
     except KeyboardInterrupt:
         interrupted = True
         result.update(ready=False, project_checks="interrupted", issue="Preflight interrupted; execution may be incomplete")
-    except (ResearchError, OSError, ValueError, OverflowError) as exc:
+    except (ResearchError, OSError, ValueError, OverflowError, RecursionError) as exc:
         result.update(ready=False, issue=str(exc))
     if run_checks:
         receipt = record_append(storage, {"kind": "preflight", "key": "preflight",
@@ -3202,23 +3422,33 @@ def preflight_receipt(project: Path, storage: Path, identity: str) -> dict:
     return prior
 
 
-def check_preflight(project: Path, storage: Path) -> str | None:
+def latest_preflight(storage: Path, target: dict | None = None) -> str | None:
+    for identity in reversed(record_ids(storage)):
+        entry = evidence_read(safe_path(storage, "records", "entries", identity + ".json"))
+        if digest(entry) != identity:
+            raise ResearchError("Record identity mismatch")
+        if entry.get("kind") == "preflight":
+            result = entry["result"]
+            if target is not None and result.get("configuration_present") is False:
+                continue
+            binding = result.get("binding", {})
+            # Older failed checks may have no candidate identity. A later matching pass resolves them.
+            if target is None or all(key not in binding or binding[key] == value for key, value in target.items()):
+                return identity
+    return None
+
+
+def check_preflight(project: Path, storage: Path, target: dict | None = None) -> str | None:
     if not path_exists(safe_path(storage, "preflight.json")):
         return
     current = preflight(project, storage)
     latest = read_json(safe_path(storage, "preflight-latest.json"))
     prior = preflight_receipt(project, storage, latest["record_id"])
-    identities = record_ids(storage)
-    latest_id = None
-    for identity in reversed(identities):
-        entry = evidence_read(safe_path(storage, "records", "entries", identity + ".json"))
-        if digest(entry) != identity:
-            raise ResearchError("Record identity mismatch")
-        if entry.get("kind") == "preflight":
-            latest_id = identity
-            break
-    if (latest["record_id"] != latest_id or not prior["ready"] or current.get("binding") != prior.get("binding")
-            or not current.get("budget_valid") or not current.get("clean_tree") or not current.get("storage_ignored")):
+    latest_id = latest_preflight(storage)
+    binding = current.get("binding", {})
+    if (latest["record_id"] != latest_id or not prior["ready"] or binding != prior.get("binding")
+            or not current.get("budget_valid") or not current.get("clean_tree") or not current.get("storage_ignored")
+            or any(binding.get(key) != value for key, value in (target or {}).items())):
         raise ResearchError("Project preflight is missing, failed or stale; inspect preflight before prepare")
     return latest["record_id"]
 
@@ -3226,33 +3456,56 @@ def check_preflight(project: Path, storage: Path) -> str | None:
 def workflow_status(args: argparse.Namespace) -> dict:
     project, storage = evidence_paths(args.project)
     storage.mkdir(exist_ok=True)
+    with project_lock(storage):
+        return workflow_status_locked(args, project, storage)
+
+
+def workflow_status_locked(args: argparse.Namespace, project: Path, storage: Path) -> dict:
     entries = record_entries(storage)
     withdrawn = {item["target"] for item in entries if item["kind"] == "withdraw"}
     packets = []
     for packet in (item for item in entries if item["kind"] == "freeze"):
         stale = [asset["path"] for asset in packet["assets"] if not evidence_artifact(project, asset["path"]).is_file()
                  or file_digest(evidence_artifact(project, asset["path"])) != asset["sha256"]]
-        votes = {}
+        latest = {}
         for item in entries:
             if item["kind"] == "review" and item["packet"] == packet["id"]:
-                votes[item["reviewer"]] = {"record_id": item["id"], "status": "withdrawn" if item["id"] in withdrawn else item["status"],
-                                          "decision": None if item["id"] in withdrawn else item["decision"], "model": item["model"]}
-        missing = [actor for actor in packet["reviewers"] if not actor.strip() or votes.get(actor, {}).get("status") != "completed"]
-        usable = not (missing or stale or packet["id"] in withdrawn)
+                actor = item["reviewer"]
+                # A delayed invitation update cannot revise a delivered judgment.
+                if item["status"] == "completed" or latest.get(actor, {}).get("status") != "completed":
+                    latest[actor] = item
+        votes = {actor: {"record_id": item["id"], "status": "withdrawn" if item["id"] in withdrawn else item["status"],
+                         "decision": None if item["id"] in withdrawn else item["decision"], "model": item["model"]}
+                 for actor, item in latest.items()}
+        reviewers = packet["reviewers"]
+        roster_issue = review_roster_error(reviewers)
+        required = reviewers if isinstance(reviewers, list) else []
+        missing = [actor for actor in required if not isinstance(actor, str) or not actor.strip()
+                   or votes.get(actor, {}).get("status") != "completed"]
+        received = not (roster_issue or missing)
+        usable = received and not (stale or packet["id"] in withdrawn)
         decisions = [vote["decision"] for vote in votes.values()]
         packets.append({"packet": packet["id"], "stale_artifacts": stale, "missing_reviews": missing,
-                        "reviews": votes, "all_reviews_received": not missing, "usable_for_current_scope": usable,
+                        "reviews": votes, "all_reviews_received": received, "usable_for_current_scope": usable,
                         "decision": "accepted" if usable and all(value == "accept" for value in decisions) else
                                     "rejected" if usable and "reject" in decisions else "unresolved"})
+        if roster_issue:
+            packets[-1]["roster_issue"] = roster_issue
     integrity = {"saved_records": "verified", "experiment_artifacts": "not_attached"}
     if path_exists(safe_path(storage, "protocol.json")):
         try:
-            dependencies = evidence_dependencies(project, storage, True)
+            input_failures = [item for item in entries if item["kind"] == "input_failure"]
+            dependencies = evidence_dependencies(project, storage, True, input_failures=input_failures)
+            integrity["active_protocol_sha256"] = digest(dependencies["active_protocol"])
+            if input_failures:
+                integrity["input_failure_ids"] = [item["id"] for item in input_failures]
             integrity["experiment_artifacts"] = "verified" if dependencies["ready"] else "incomplete"
             integrity["issues"] = [run["evidence_issue"] for run in dependencies["runs"] if "evidence_issue" in run]
+            if "reconciliation_issue" in dependencies:
+                integrity["issues"].insert(0, dependencies["reconciliation_issue"])
         except (ResearchError, OSError, ValueError, KeyError) as exc:
             integrity.update(experiment_artifacts="unavailable", issue=str(exc))
-    result = {"execution": inspect(storage, None), "artifact_integrity": integrity,
+    result = {"execution": inspect_locked(storage, None), "artifact_integrity": integrity,
               "scientific_assessability": "not_automatically_assessed", "reviewer_decisions": packets,
               "native_verification": {"status": "not_activated"},
               "administration": {"record_count": len(entries), "preflight_seconds": sum(
@@ -3265,9 +3518,12 @@ def workflow_status(args: argparse.Namespace) -> dict:
         directory = safe_path(storage, "evidence", session_id)
         state = evidence_session(project, directory, session_id)
         if state:
-            status = evidence_status(project, storage, directory, state["activations"][-1])
+            activation = state["activations"][-1]
+            status = evidence_status(project, storage, directory, activation)
             result["native_verification"] = {key: status[key] for key in
                 ("status", "fresh", "native_response_matched", "ready_to_close", "unmet", "scope_version", "size", "reader_progress", "diagnostics") if key in status}
+            result["native_verification"].update(lifecycle=activation["state"], generation=activation["id"],
+                                                 closed_at=activation["closed_at"], closure_reason=activation["reason"])
     identity = digest(result)
     folder = safe_path(storage, "status")
     folder.mkdir(exist_ok=True)
@@ -3285,15 +3541,15 @@ def workflow_status(args: argparse.Namespace) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    for name in ("init", "prepare", "run", "inspect", "compare", "reconcile"):
+    for name in ("init", "prepare", "run", "inspect", "compare", "verify-result", "reconcile"):
         command = sub.add_parser(name)
         command.add_argument("--project", required=True, help="Git repository root")
         if name == "prepare":
             command.add_argument("--label", required=True)
             command.add_argument("--hypothesis", default="")
             command.add_argument("--replicate", action="store_true")
-        if name in {"run", "inspect"}:
-            command.add_argument("--id", required=name == "run")
+        if name in {"run", "inspect", "verify-result"}:
+            command.add_argument("--id", required=name != "inspect")
         if name == "compare":
             command.add_argument("--baseline", required=True)
             command.add_argument("--candidate", required=True)
@@ -3394,6 +3650,8 @@ def main() -> int:
             result = execute(project, storage, args.id)
         elif args.action == "inspect":
             result = inspect(storage, args.id)
+        elif args.action == "verify-result":
+            result = verify_result(storage, args.id)
         elif args.action == "reconcile":
             result = reconcile(project, storage, args)
         else:

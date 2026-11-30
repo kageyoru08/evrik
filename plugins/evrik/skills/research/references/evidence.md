@@ -55,7 +55,10 @@ evidence close --project ROOT
 ```
 
 Add `--experiment` after establishing the real runner's `reconcile` entry;
-it attaches existing obligations, comparisons, claims and run state. Omit
+it attaches existing obligations, comparisons, claims, run state and recorded
+input failures from preparation. A new input failure requires a fresh readback.
+`status --since` exposes the receipt identities under `artifact_integrity`.
+These attempts consume no launch budget. Omit
 `--public-web` when public source capture is outside the task. The CLI derives
 the native session and thread IDs from its two named runtime values; missing
 identity is not repaired by inventing an ID. Initial support is the activated
@@ -90,8 +93,8 @@ new activation and do not inherit native credit from the previous handler.
 Prefer correcting or revising the existing active scope over creating another
 generation for bookkeeping. This does not reopen an already closed activation.
 
-Identify the loaded revision by its handler SHA-256 and payload hashes, not
-version 1.0.0 alone. Start a fresh native task after a payload refresh and verify
+Identify the loaded revision by its handler SHA-256 and payload hashes.
+Start a fresh native task after a payload refresh and verify
 skill/hook discovery; an existing chat can retain old instructions.
 Activation records intent and exact deliverable paths. Native hooks must also
 be discovered, enabled and trusted through Codex's `/hooks` interface. They
@@ -196,6 +199,8 @@ truncation substitutes for the declared contents. Read every segment in its unit
 context and assess that bundle against
 the question and retained sources. The generated obligation/run view is a
 closure companion; carry its material state into the actual checkpoint.
+For an attached experiment the companion includes the active evaluation protocol.
+Changing its comparison rule, data or budget requires a fresh readback.
 
 For `stream-v2`, each page and its hook validate the immutable snapshot and
 exact page response without rescanning current deliverables or run archives.
@@ -299,9 +304,9 @@ a retrieval merely to replace a failed receipt or imply recovery is guaranteed.
 | --- | --- | --- |
 | Root native generated reader | Pre/Post request, response bytes and part hashes; full current scope at check/close | Does not attest comprehension, outer display or continuous freshness |
 | Root native `webrun` search/open/find | Bounded request/returned text, source reader and record references | Explicit hook-workspace route for stream sessions; supported text only, 256 KiB capture and source bundle limits |
-| Exa or another source tool | `record source` imports an already saved ordinary response and explicit identity metadata | Not automatic native capture; do not retrieve again just to fill a receipt |
+| Anonymous web or local source | `record source` imports an already saved ordinary response and explicit identity metadata | Not automatic native capture; do not retrieve again just to fill a receipt |
 | Worker ordinary output | `record save`, or `record review` bound to a frozen packet | Caller-reported identity; no private sessions, implied routing, or model attestation |
-| Scientific acceptance | Human/agent judgment against the declared protocol | Neither MATCH, exit 0, result `valid`, nor collected votes establishes it |
+| Scientific acceptance | AI assesses the evidence against the declared protocol under the user's final authority | Record the scientific rationale separately from execution, artifact validation, native matching and reviewer votes |
 
 Separate capability **specified**, **installed**, **ready**, and **verified in
 this environment**. Record host/version, observed probe and any unavailable
@@ -330,18 +335,42 @@ the saved object does not share the input file's inode. Filesystems without
 hard-link support report an error. Failed staging files may remain for diagnosis
 but carry no record credit and do not block a later save of unchanged input.
 Existing final objects, including historical corruption, are never overwritten.
+Missing or incomplete record-ledger membership is rejected against the saved
+entry files, including an entry left by interrupted ledger publication. Preserve
+those bytes and reconcile the original history manually; do not reset the ledger
+or delete an unlisted entry to resume. Orphan staging/object bytes alone carry
+no record credit.
 Repeating the same
 event is idempotent. A withdrawal appends a record; it never edits the vote.
-A frozen packet declares required reviewer identities. Failed or missing
+A later invitation or progress update leaves a delivered judgment in effect.
+Withdrawing the latest judgment leaves the review unresolved until a new judgment arrives.
+A frozen packet requires distinct reviewer names after trimming surrounding
+whitespace. Each review uses the exact name stored in the packet. A historical
+packet with an empty or ambiguous roster remains unresolved and retains its votes.
+Failed or missing
 invitations remain unresolved; recovering a review uses those saved artifacts,
 not another experiment or an invented approval. Inspect the current native
 inventory and actual returned actor ID before any authorized invitation.
 Recording a status does not dispatch, queue, cancel or attest an actor.
 
+AI reviewers record their own judgments. The user can monitor the checkpoint
+and status changes at any time. If the user exercises final authority, the AI
+applies the direction to the affected work immediately. When recording is
+authorized, save the actual direction and its scope. When it supersedes a
+packet decision, withdraw the packet. Its reviews remain visible and its
+aggregate status becomes unresolved. Withdraw an individual vote only when
+that specific judgment was retracted or found invalid. Record the effective
+direction in the checkpoint with a link to the superseded record. Preserve
+the measured result and earlier review. Never infer an approval or veto from silence.
+
 `status` separates execution, saved-artifact integrity, scientific assessability,
 review decisions, and native verification. A review of changed packet bytes is
 stale. An accepted review packet is still not scientific qualification. The
-delta view suppresses unchanged facets. Administration reports only measured
+delta view suppresses unchanged facets. Artifact integrity includes the current
+reconciliation blocker when one is present. The delta reports a changed active
+protocol by its hash and shows the generation and lifecycle alongside current
+native checks.
+Administration reports only measured
 local preflight time and record counts; model tokens, other administrative time
 and cost stay unknown. Do not claim a saving percentage from those counters.
 

@@ -1,5 +1,7 @@
 """Observable record, recovery and project preflight behavior; no model calls."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import genericpath
 import hashlib
 import json
@@ -8,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Event, get_ident
 import unittest
 from unittest.mock import patch
 
@@ -96,6 +99,89 @@ class WorkflowTests(unittest.TestCase):
                     operation()
                 self.assertEqual({p.relative_to(self.storage): p.read_bytes() for p in self.storage.rglob("*") if p.is_file()}, before)
 
+    def test_record_history_loss_refuses_status_and_append_without_rewriting_evidence(self):
+        saved = self.record("save", input="review.md")
+        self.file.write_bytes(b"A later version must remain in the record history\n")
+        self.record("save", input="review.md")
+        ledger = self.storage / "records/ledger.json"
+        original = ledger.read_bytes()
+        records = self.storage / "records"
+        for value in (None, [], [saved["id"]]):
+            with self.subTest(ledger=value):
+                if value is None:
+                    ledger.unlink()
+                else:
+                    ledger.write_text(json.dumps(value), encoding="utf-8")
+                try:
+                    before = {p.relative_to(records): p.read_bytes() for p in records.rglob("*") if p.is_file()}
+                    for operation in (self.status, lambda: self.record("save", input="review.md")):
+                        with self.assertRaisesRegex(r.ResearchError, "record ledger.*saved entries"):
+                            operation()
+                        self.assertEqual({p.relative_to(records): p.read_bytes() for p in records.rglob("*") if p.is_file()}, before)
+                finally:
+                    ledger.write_bytes(original)
+        self.assertEqual(self.status()["administration"]["record_count"], 2)
+
+    def test_interrupted_record_ledger_publication_preserves_incomplete_history(self):
+        self.record("save", input="review.md")
+        self.file.write_bytes(b"New evidence whose ledger publication is interrupted\n")
+        publish = r.atomic_json
+
+        def interrupted(path, value):
+            if path.name == "ledger.json":
+                raise OSError("record ledger publication interrupted")
+            return publish(path, value)
+
+        with patch.object(r, "atomic_json", side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, "record ledger publication interrupted"):
+                self.record("save", input="review.md")
+        records = self.storage / "records"
+        before = {p.relative_to(records): p.read_bytes() for p in records.rglob("*") if p.is_file()}
+        for operation in (self.status, lambda: self.record("save", input="review.md")):
+            with self.assertRaisesRegex(r.ResearchError, "record ledger.*saved entries"):
+                operation()
+            self.assertEqual({p.relative_to(records): p.read_bytes() for p in records.rglob("*") if p.is_file()}, before)
+
+    def test_status_waits_for_record_publication_without_false_history_loss(self):
+        self.record("save", input="review.md")
+        self.file.write_bytes(b"A concurrent new record version\n")
+        entry_ready, status_waiting, release = Event(), Event(), Event()
+        publish, lock = r.atomic_json, r.project_lock
+        status_actor = None
+
+        def paused_ledger(path, value):
+            if path.name == "ledger.json":
+                entry_ready.set()
+                if not release.wait(10):
+                    raise TimeoutError("Test writer was not released")
+            return publish(path, value)
+
+        @contextmanager
+        def observed_lock(*args, **kwargs):
+            if get_ident() == status_actor:
+                status_waiting.set()
+            with lock(*args, **kwargs):
+                yield
+
+        def status():
+            nonlocal status_actor
+            status_actor = get_ident()
+            return self.status()
+
+        with patch.object(r, "atomic_json", side_effect=paused_ledger), \
+                patch.object(r, "project_lock", observed_lock), ThreadPoolExecutor(max_workers=2) as pool:
+            writer = pool.submit(self.record, "save", input="review.md")
+            try:
+                self.assertTrue(entry_ready.wait(5))
+                reader = pool.submit(status)
+                self.assertTrue(status_waiting.wait(5))
+                self.assertFalse(reader.done())
+                release.set()
+                writer.result(timeout=10)
+                self.assertEqual(reader.result(timeout=10)["administration"]["record_count"], 2)
+            finally:
+                release.set()
+
     def test_interrupted_record_copy_recovers_without_overwriting_existing_objects(self):
         raw = b"Large immutable record\n" * 4096
         self.file.write_bytes(raw)
@@ -167,8 +253,16 @@ class WorkflowTests(unittest.TestCase):
         self.record("review", input="review.md", packet=packet, reviewer="peer", status="completed", decision="accept", model="reported-model")
         self.assertEqual(self.status()["reviewer_decisions"][0]["decision"], "accepted")
         self.assertEqual(self.status()["scientific_assessability"], "not_automatically_assessed")
-        self.record("withdraw", target=vote["id"], reason="Reviewer corrected the vote")
-        self.assertEqual(self.status()["reviewer_decisions"][0]["decision"], "unresolved")
+        self.record("review", input="capacity.txt", packet=packet, reviewer="root", status="failed", decision=None, model="reported-model")
+        reviewed = self.status()["reviewer_decisions"][0]
+        self.assertEqual(reviewed["decision"], "accepted")
+        self.assertEqual(reviewed["reviews"]["root"]["record_id"], vote["id"])
+        revised = self.record("review", input="review.md", packet=packet, reviewer="root", status="completed", decision="reject", model="reported-model")
+        self.assertEqual(self.status()["reviewer_decisions"][0]["decision"], "rejected")
+        self.record("withdraw", target=revised["id"], reason="Reviewer retracted the latest vote")
+        withdrawn = self.status()["reviewer_decisions"][0]
+        self.assertEqual(withdrawn["decision"], "unresolved")
+        self.assertEqual(withdrawn["reviews"]["root"]["status"], "withdrawn")
         self.file.write_bytes(b"Materially changed packet")
         status = self.status()["reviewer_decisions"][0]
         self.assertEqual(status["stale_artifacts"], ["review.md"])
@@ -200,14 +294,33 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(status["decision"], "unresolved")
                 self.assertEqual(before, {path: path.read_bytes() for path in (self.storage / "records").rglob("*") if path.is_file()})
 
+    def test_review_roster_cannot_count_a_whitespace_variant_twice(self):
+        with self.assertRaisesRegex(r.ResearchError, "unique"):
+            self.record("freeze", artifact=["review.md"], reviewer=["peer", "peer "])
+        self.assertFalse((self.storage / "records").exists())
+        assets = r.record_assets(self.project, self.storage, ["review.md"])
+        for actors in ([], ["peer", "peer "], ["peer", "peer"]):
+            with self.subTest(actors=actors):
+                packet = r.record_append(self.storage, {"kind": "freeze", "key": "legacy",
+                                         "assets": assets, "reviewers": actors})["id"]
+                for actor in set(actors):
+                    self.record("review", input="review.md", packet=packet, reviewer=actor,
+                                status="completed", decision="accept", model=None)
+                status = next(p for p in self.status()["reviewer_decisions"] if p["packet"] == packet)
+                self.assertFalse(status["all_reviews_received"])
+                self.assertFalse(status["usable_for_current_scope"])
+                self.assertEqual(status["decision"], "unresolved")
+                self.assertTrue(status["roster_issue"])
+
     def test_source_import_identity_disagreement_is_not_native_or_semantic_support(self):
-        metadata = {"provider": "exa", "call_id": "ordinary-call-1", "requested_url": "https://example.org/v1",
+        metadata = {"provider": "web", "call_id": "ordinary-call-1", "requested_url": "https://example.org/v1",
                     "resolved_url": "https://example.org/v2", "title": "Observed title", "version": "v2",
                     "access": "abstract", "expected": {"resolved_url": "https://example.org/v1", "title": "Expected title", "version": "v1"}}
         (self.project / "source.json").write_text(json.dumps(metadata), encoding="utf-8")
         receipt = self.record("source", input="review.md", metadata="source.json")
         self.assertFalse(receipt["native_capture"])
         source = r.record_entries(self.storage)[0]["source"]
+        self.assertEqual(source["provider"], metadata["provider"])
         self.assertEqual(set(source["identity_checks"].values()), {"mismatch"})
         self.assertEqual(source["semantic_support"], "unreviewed")
         self.assertFalse(source["identity_verified"])
@@ -241,7 +354,11 @@ class WorkflowTests(unittest.TestCase):
                  ("resolved_url", "https://@example.org/p", 2),
                  ("requested_url", "\x01https://example.org/p", 2),
                  ("resolved_url", "https://exam\tple.org/p", 2),
+                 ("requested_url", "https://example.org:notaport/p", 2),
+                 ("resolved_url", "https://example.org:65536/p", 2),
                  ("requested_url", "HTTPS://example.org/?tag=@public", 0),
+                 ("requested_url", "https://example.org:443/p", 0),
+                 ("resolved_url", "https://[2001:db8::1]:65535/p", 0),
                  ("resolved_url", "https://example.org/a%20b", 0))
         for field, url, expected in cases:
             with self.subTest(field=field, url=url):
@@ -466,6 +583,57 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(nonfinite["issue"])
         self.assertEqual(r.record_entries(self.storage)[-1]["result"], nonfinite)
         self.assertEqual(path.read_text(encoding="utf-8"), raw)
+
+    def test_preflight_binds_the_configuration_and_fixture_bytes_it_reads(self):
+        def git(*args):
+            completed = subprocess.run(["git", "-C", str(self.project), *args], capture_output=True, text=True)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+
+        git("init", "-q")
+        (self.project / ".gitignore").write_text(".research/\n", encoding="utf-8")
+        git("add", ".")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+        self.storage.mkdir()
+        r.initialize(self.project, self.storage)
+        configuration = self.storage / "preflight.json"
+        fixture = self.storage / "fixture.json"
+        inputs = {
+            "config": (configuration, b'{"checks":[],"required_runs":1,"result_fixture":".research/fixture.json"}'),
+            "fixture": (fixture, b'{"metrics":{"mse":1}}'),
+        }
+        open_path = Path.open
+
+        for field, (edited, original_bytes) in inputs.items():
+            with self.subTest(field=field):
+                for path, data in inputs.values():
+                    path.write_bytes(data)
+                saved = False
+
+                def open_then_save(path, mode="r", *args, **kwargs):
+                    stream = open_path(path, mode, *args, **kwargs)
+                    if saved or path != edited or not mode.startswith("r"):
+                        return stream
+
+                    @contextmanager
+                    def observed_read():
+                        nonlocal saved
+                        with stream:
+                            yield stream
+                        saved = True
+                        edited.write_bytes(original_bytes + b"\n")
+
+                    return observed_read()
+
+                with patch.object(Path, "open", open_then_save):
+                    result = r.preflight(self.project, self.storage, run_checks=True)
+
+                self.assertTrue(saved)
+                self.assertEqual(edited.read_bytes(), original_bytes + b"\n")
+                self.assertEqual(result["binding"][field], hashlib.sha256(original_bytes).hexdigest())
+                self.assertEqual(result["binding"]["fixture"], result["fixture"]["result_sha256"])
+                self.assertFalse(result["ready"])
+                self.assertEqual(result["issue"], "Project changed during preflight")
+                self.assertEqual(r.record_entries(self.storage)[-1]["result"], result)
 
 
 if __name__ == "__main__":

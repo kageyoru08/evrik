@@ -3,3 +3,6 @@ __pycache__/
 .research/
 .venv/
 dist/
+/AGENTS.md
+/CURRENT.md
+/_workspace/

@@ -401,7 +401,15 @@ class SnapshotEvidenceTests(StreamEvidenceTests):
     def test_complete_status_has_no_actionable_reader_and_closed_staleness_is_preserved(self):
         activation = self.action("activate")
         self.finish(activation["resume_command"])
+        status_args = argparse.Namespace(project=str(self.project), since=None)
+        active = r.workflow_status(status_args)
         closed = self.action("close")
+        status_args.since = active["snapshot"]
+        change = r.workflow_status(status_args)["changes"]["native_verification"]
+        self.assertEqual((active["native_verification"]["lifecycle"], change["lifecycle"]), ("active", "closed"))
+        self.assertEqual(change["generation"], activation["generation"])
+        self.assertEqual(change["closure_reason"], closed["reason"])
+        self.assertTrue(change["native_response_matched"])
         self.assertTrue(closed["ready_to_close"])
         self.assertIsNone(closed["reader_progress"]["next_command"])
         for key in ("next_readback_command", "resume_command", "readback_command", "sources_command"):
@@ -412,6 +420,20 @@ class SnapshotEvidenceTests(StreamEvidenceTests):
         with self.assertRaises(r.ResearchError):
             self.action("close")
         self.assertEqual((self.directory / "session.json").read_bytes(), original)
+
+    def test_workflow_status_retains_incomplete_close_without_offering_a_closed_reader(self):
+        self.action("activate")
+        self.action("next")  # Emitted without native delivery.
+        args = argparse.Namespace(project=str(self.project), since=None)
+        previous = r.workflow_status(args)
+        self.assertIsNotNone(previous["native_verification"]["reader_progress"]["next_command"])
+        self.action("close", incomplete=True, reason="Stopped before final readback")
+        args.since = previous["snapshot"]
+        current = r.workflow_status(args)["changes"]["native_verification"]
+        self.assertEqual(current["lifecycle"], "closed")
+        self.assertFalse(current["native_response_matched"])
+        self.assertGreater(current["reader_progress"]["remaining_pages"], 0)
+        self.assertIsNone(current["reader_progress"]["next_command"])
 
     def test_safe_command_spelling_binds_native_proof_but_compound_commands_do_not(self):
         activation = self.action("activate")

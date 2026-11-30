@@ -301,6 +301,29 @@ class RunnerTests(unittest.TestCase):
         self.assertNotEqual(old_id, new_id)
         self.assertEqual(command(self.project, "run", "--id", new_id)["status"], "completed")
 
+    def test_one_note_preserves_independent_comparisons(self):
+        context, obligation = self.inherited_review()
+        self.disposition(context, "context")
+        reference = self.project / ".research/reference.txt"
+        original = reference.read_bytes()
+        reference.write_bytes(b"An earlier calibration.\n")
+        self.verify_inherited(obligation)
+        (self.project / ".research/evaluator.py").write_bytes((self.project / "evaluate.py").read_bytes())
+        self.disposition(obligation, "verify", "--reference", ".research/evaluator.py", "--current", "evaluate.py")
+        self.assertIn("comparison failed", self.invoke("prepare", "--label", "two-files", expected=2)["error"])
+        reference.write_bytes(original)
+        current = self.verify_inherited(obligation)
+        self.assertEqual({obs["current"]["path"] for obs in current["coverage"][1]["required_comparisons"]},
+                         {"protected.txt", "evaluate.py"})
+        run_id = self.prepare("both-verified")
+        # A second authority for identical current bytes is still a new obligation.
+        (self.project / ".research/calibration.txt").write_bytes(original)
+        self.disposition(obligation, "verify", "--reference", ".research/calibration.txt", "--current", "protected.txt")
+        self.assertIn("new protected selector", self.invoke("run", "--id", run_id, expected=2)["error"])
+        self.assertEqual(command(self.project, "inspect")["launch_claims_used"], 0)
+        fresh = self.prepare("all-three")
+        self.assertEqual(command(self.project, "run", "--id", fresh)["status"], "completed")
+
     def test_reconciliation_byte_ranges_and_git_reference_read_actual_content(self):
         git(self.project, "config", "core.autocrlf", "true")
         git(self.project, "config", "core.eol", "crlf")
@@ -330,15 +353,34 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(command(self.project, "run", "--id", self.prepare("partial-content"))["status"], "completed")
         self.assertEqual(git(self.project, "config", "core.autocrlf"), "true")
         self.assertEqual(git(self.project, "config", "core.eol"), "crlf")
-        self.disposition(unit, "verify", "--reference", "protected.txt", "--reference-revision", reference_commit,
-                         "--current", "protected.txt")
-        self.assertIn("comparison failed", self.invoke("prepare", "--label", "whole-file-mismatch", expected=2)["error"])
         # Explicit archive attributes still cannot weaken exact protected-byte checks.
         self.commit_file(".gitattributes", "protected.txt text eol=crlf\n")
         self.disposition(unit, "verify", *selectors)
         self.assertIn("does not match prepared source", self.invoke(
             "prepare", "--label", "attribute-conversion", expected=2)["error"])
+        self.disposition(unit, "verify", "--reference", "protected.txt", "--reference-revision", reference_commit,
+                         "--current", "protected.txt")
+        self.disposition(unit, "verify", *selectors)
+        self.assertIn("comparison failed", self.invoke("prepare", "--label", "whole-file-mismatch", expected=2)["error"])
         self.assertEqual(command(self.project, "inspect")["launch_claims_used"], 1)
+
+    def test_independent_ranges_in_one_file_remain_required(self):
+        context, obligation = self.inherited_review()
+        self.disposition(context, "context")
+        reference = self.project / ".research/reference.txt"
+        original = reference.read_bytes()
+        reference.write_bytes(b"?" + original[1:])
+        for span in ("0:1", "1:3"):
+            self.disposition(obligation, "verify", "--reference", ".research/reference.txt", "--current", "protected.txt",
+                             "--reference-range", span, "--current-range", span)
+        self.assertIn("comparison failed", self.invoke("prepare", "--label", "disjoint-ranges", expected=2)["error"])
+        reference.write_bytes(original)
+        self.disposition(obligation, "verify", "--reference", ".research/reference.txt", "--current", "protected.txt",
+                         "--reference-range", "0:1", "--current-range", "0:1")
+        run_id = self.prepare("two-ranges")
+        reference.write_bytes(original[:1] + b"?" + original[2:])
+        self.assertIn("Stale reconciliation reference", self.invoke("run", "--id", run_id, expected=2)["error"])
+        self.assertEqual(command(self.project, "inspect")["launch_claims_used"], 0)
 
     def test_prepared_code_is_unchanged_by_later_checkout_edits(self):
         baseline = self.prepare("baseline")
@@ -424,6 +466,28 @@ class RunnerTests(unittest.TestCase):
         self.invoke("run", "--id", second, expected=2)
         self.assertFalse((self.run_path(second) / "run.log").exists())
         self.assertEqual(command(self.project, "inspect")["launch_claims_used"], 2)
+
+    def test_mixed_restore_cannot_reopen_budget_with_retained_execution_files(self):
+        self.protocol(lambda p: p["budget"].update(max_runs=1))
+        launched = self.prepare("launched")
+        other = self.prepare("unlaunched", "--replicate")
+        directory = self.run_path(launched)
+        manifest = directory / "manifest.json"
+        prepared = manifest.read_bytes()
+        command(self.project, "run", "--id", launched)
+        log = (directory / "run.log").read_bytes()
+        result = (directory / "result.json").read_bytes()
+        manifest.write_bytes(prepared)
+        ledger_path = self.project / ".research/launches.json"
+        ledger_path.unlink()
+
+        self.assertIn("missing its claim", self.invoke("run", "--id", other, expected=2)["error"])
+        self.assertIn("missing its claim", self.invoke("inspect", expected=2)["error"])
+        self.assertFalse((self.run_path(other) / "run.log").exists())
+        self.assertFalse(ledger_path.exists())
+        self.assertEqual(manifest.read_bytes(), prepared)
+        self.assertEqual((directory / "run.log").read_bytes(), log)
+        self.assertEqual((directory / "result.json").read_bytes(), result)
 
     def test_manifest_status_and_schema_versions_fail_with_json_errors(self):
         baseline = self.prepare("baseline")
@@ -536,6 +600,9 @@ class RunnerTests(unittest.TestCase):
                 path.write_text(json.dumps(mutated), encoding="utf-8")
                 try:
                     self.invoke("compare", "--baseline", baseline, "--candidate", candidate, expected=2)
+                    integrity = command(self.project, "status")["artifact_integrity"]
+                    self.assertEqual(integrity["experiment_artifacts"], "incomplete")
+                    self.assertTrue(integrity["issues"])
                     self.assertEqual(ledger_before, (self.project / ".research/launches.json").read_bytes())
                 finally:
                     path.write_bytes(original)
@@ -545,6 +612,16 @@ class RunnerTests(unittest.TestCase):
         path.write_text(json.dumps(numeric), encoding="utf-8")
         self.assertEqual(command(self.project, "compare", "--baseline", baseline,
                                  "--candidate", candidate)["outcome"], "no_improvement")
+        self.assertEqual(command(self.project, "status")["artifact_integrity"]["experiment_artifacts"], "verified")
+
+        log = self.run_path(candidate) / "run.log"
+        log.rename(log.with_suffix(".saved"))
+        log.mkdir()
+        invalid = self.invoke("compare", "--baseline", baseline, "--candidate", candidate, expected=2)
+        self.assertIn("Log evidence changed", invalid["error"])
+        path.write_text(json.dumps({**numeric, "exit_code": False}), encoding="utf-8")
+        invalid = self.invoke("compare", "--baseline", baseline, "--candidate", candidate, expected=2)
+        self.assertIn("Run is incomplete or has invalid evidence", invalid["error"])
 
     def test_advisory_metadata_preserves_claims_and_conservative_uncertainty(self):
         run_id = self.prepare("advisory-metadata")
@@ -566,6 +643,68 @@ class RunnerTests(unittest.TestCase):
                 self.assertTrue(detail["unresolved"])
                 self.assertEqual(command(self.project, "inspect")["launch_claims_used"], 1)
                 self.invoke("run", "--id", run_id, expected=2)
+
+    def test_launch_observes_later_preflight_for_its_own_snapshot(self):
+        storage = self.project / ".research"
+        fixture = storage / "calibration.json"
+        fixture.write_text('{"metrics":{"mse":1}}', encoding="utf-8")
+        config = {"checks": [], "required_runs": 1, "result_fixture": ".research/calibration.json"}
+        (storage / "preflight.json").write_text(json.dumps(config), encoding="utf-8")
+        self.assertTrue(command(self.project, "preflight", "--run-checks")["ready"])
+        first = self.prepare("recovered")
+        second = self.prepare("earlier revision", "--replicate")
+        fixture.unlink()
+        self.assertFalse(command(self.project, "preflight", "--run-checks")["ready"])
+        self.assertIn("later project preflight", self.invoke("run", "--id", first, expected=2)["error"])
+        self.assertEqual(command(self.project, "inspect")["launch_claims_used"], 0)
+        fixture.write_text('{"metrics":{"mse":1}}', encoding="utf-8")
+        self.assertTrue(command(self.project, "preflight", "--run-checks")["ready"])
+        requalified = json.loads((storage / "preflight-latest.json").read_bytes())["record_id"]
+        self.assertEqual(command(self.project, "run", "--id", first)["status"], "completed")
+        claim = json.loads((storage / "launches.json").read_bytes())["claims"][first]
+        self.assertEqual(claim["preflight_record"], requalified)
+        self.commit_file("other.txt", "Different experiment revision.\n")
+        protocol_path = storage / "protocol.json"
+        original = protocol_path.read_bytes()
+        protocol_path.write_text("{", encoding="utf-8")
+        failed = command(self.project, "preflight", "--run-checks")
+        self.assertFalse(failed["ready"])
+        self.assertIn("commit", failed["binding"])
+        (storage / "preflight.json").unlink()
+        unconfigured = command(self.project, "preflight", "--run-checks")
+        self.assertFalse(unconfigured["ready"])
+        self.assertEqual(unconfigured["project_checks"], "not_configured")
+        self.assertEqual(unconfigured["binding"]["commit"], failed["binding"]["commit"])
+        protocol_path.write_bytes(original)
+        self.assertEqual(command(self.project, "run", "--id", second)["status"], "completed")
+
+    def test_measurement_readers_verify_the_check_that_authorized_launch(self):
+        storage = self.project / ".research"
+        self.protocol(lambda p: p.update(reference_result={"value": 21, "absolute_tolerance": 0,
+                                                           "unit": "squared response units", "source": "fixture"}))
+        config = {"required_runs": 1, "result_fixture": None, "checks": [
+            {"name": "calibration", "command": ["{python}", "-c", "print(1)"], "timeout_seconds": 8}]}
+        (storage / "preflight.json").write_text(json.dumps(config), encoding="utf-8")
+        command(self.project, "preflight", "--run-checks")
+        baseline = self.prepare("baseline")
+        command(self.project, "run", "--id", baseline)
+        candidate = self.prepare("repeat", "--replicate")
+        released = command(self.project, "preflight", "--run-checks")
+        command(self.project, "run", "--id", candidate)
+        compare = ("compare", "--baseline", baseline, "--candidate", candidate)
+        verify = ("verify-result", "--id", candidate)
+        command(self.project, *compare)
+        command(self.project, *verify)
+        log = self.project / released["checks"][0]["log"]
+        log.write_text("different calibration record", encoding="utf-8")
+        for action in (compare, verify):
+            self.assertIn("Preflight log changed", self.invoke(*action, expected=2)["error"])
+        ledger_path = storage / "launches.json"
+        ledger = json.loads(ledger_path.read_bytes())
+        ledger["claims"][candidate]["preflight_record"] = None
+        ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+        for action in (compare, verify):
+            self.assertIn("Invalid preflight record identity", self.invoke(*action, expected=2)["error"])
 
     def test_changed_active_execution_caps_require_new_preparation(self):
         original_budget = json.loads((self.project / ".research/protocol.json").read_text(encoding="utf-8"))["budget"]
@@ -680,6 +819,29 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(overview["launch_claims_used"], 1)
         self.assertEqual(command(self.project, "inspect", "--id", repeated["id"])["status"], "prepared")
 
+    def test_prepare_rechecks_a_reused_source_archive(self):
+        run_id = self.prepare("saved source")
+        directory = self.run_path(run_id)
+        archive = directory / "source.zip"
+        manifest = directory / "manifest.json"
+        original_archive = archive.read_bytes()
+        original_manifest = manifest.read_bytes()
+        damaged_archive = b"incomplete saved archive"
+        archive.write_bytes(damaged_archive)
+
+        rejected = self.invoke("prepare", "--label", "same input", expected=2)
+        self.assertIn("Source archive integrity check failed", rejected["error"])
+        self.assertEqual(archive.read_bytes(), damaged_archive)
+        self.assertEqual(manifest.read_bytes(), original_manifest)
+        overview = command(self.project, "inspect")
+        self.assertEqual(overview["launch_claims_used"], 0)
+        self.assertEqual([run["id"] for run in overview["runs"]], [run_id])
+
+        archive.write_bytes(original_archive)
+        recovered = command(self.project, "prepare", "--label", "restored source")
+        self.assertTrue(recovered["deduplicated"])
+        self.assertEqual(recovered["id"], run_id)
+
     def test_invalid_metric_is_not_valid_evidence(self):
         self.protocol(lambda p: p["budget"].update(max_runs=5))
         baseline = self.prepare("valid")
@@ -754,7 +916,9 @@ class RunnerTests(unittest.TestCase):
             "def failed_open(path,mode='r',*args,**kwargs):\n"
             " global hits\n"
             " if path==target and mode=='rb':\n"
-            "  hits+=1\n  raise PermissionError('Injected terminal log read failure')\n"
+            "  hits+=1\n"
+            "  if fault=='read-interrupt': raise KeyboardInterrupt()\n"
+            "  raise PermissionError('Injected terminal log read failure')\n"
             " return original_open(path,mode,*args,**kwargs)\n"
             "def failed_fsync(fd):\n"
             " global hits\n opened=os.fstat(fd)\n"
@@ -766,15 +930,16 @@ class RunnerTests(unittest.TestCase):
             "  raise OSError('Injected terminal log fsync failure')\n"
             " return original_fsync(fd)\n"
             "if fault=='metadata': os.stat=failed_stat\n"
-            "elif fault=='read': Path.open=failed_open\nelse: os.fsync=failed_fsync\n"
+            "elif fault in ('read', 'read-interrupt'): Path.open=failed_open\nelse: os.fsync=failed_fsync\n"
             "try: raise SystemExit(code['main']())\n"
             "finally: print('FAULT_HITS='+str(hits),file=sys.stderr)\n"
         )
         cases = (("metadata", "result.json", 0), ("read", "run.log", 0),
+                 ("read-interrupt", "result.json", 0), ("read-interrupt", "run.log", 0),
                  ("fsync", "run.log", 0), ("interrupt", "run.log", 0), ("fsync", "run.log", 7))
         self.protocol(lambda value: value["budget"].update(max_runs=len(cases)))
         for fault, filename, exit_code in cases:
-            with self.subTest(fault=fault, exit_code=exit_code):
+            with self.subTest(fault=fault, filename=filename, exit_code=exit_code):
                 if exit_code:
                     self.protocol(lambda value: value.update(command=["{python}", "-c", "raise SystemExit(7)", "{result}"]))
                 run_id = self.prepare(fault, "--replicate")
@@ -788,10 +953,11 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn("FAULT_HITS=1", result.stderr)
                 self.assertEqual(json.loads(result.stdout), stored)
                 self.assertEqual(stored["evidence"]["status"], "invalid")
+                reason = "KeyboardInterrupt" if fault == "read-interrupt" else "Injected terminal"
                 if not exit_code:
-                    self.assertIn("Injected terminal", stored["evidence"]["reason"])
-                if fault != "metadata":
-                    self.assertIn("Injected terminal", stored["log_error"])
+                    self.assertIn(reason, stored["evidence"]["reason"])
+                if filename == "run.log":
+                    self.assertIn(reason, stored["log_error"])
                 original = {name: (directory / name).read_bytes() for name in
                             (("run.log", "manifest.json") if exit_code else ("result.json", "run.log", "manifest.json"))}
                 inspected = self.invoke("inspect", "--id", run_id, expected=0)
@@ -800,6 +966,23 @@ class RunnerTests(unittest.TestCase):
                 self.invoke("run", "--id", run_id, expected=2)
                 self.assertEqual({name: (directory / name).read_bytes() for name in original}, original)
         self.assertEqual(command(self.project, "inspect")["launch_claims_used"], len(cases))
+
+    def test_preflight_validates_all_checks_before_running_the_first(self):
+        storage = self.project / ".research"
+        first = {"name": "marker", "command": ["{python}", "-c",
+                 "from pathlib import Path; Path('.research/marker').touch()"], "timeout_seconds": 5}
+        for last in (first, {**first, "name": "second", "command": []}):
+            with self.subTest(last=last["name"]):
+                config = {"checks": [first, last], "required_runs": 1, "result_fixture": None}
+                (storage / "preflight.json").write_text(json.dumps(config), encoding="utf-8")
+                result = self.invoke("preflight", "--run-checks", expected=0)
+                self.assertFalse(result["ready"])
+                self.assertIn("Invalid or duplicate preflight check", result["issue"])
+                self.assertEqual(result["checks"], [])
+                self.assertFalse((storage / "marker").exists())
+                record = json.loads((storage / "preflight-latest.json").read_bytes())["record_id"]
+                stored = json.loads((storage / "records/entries" / (record + ".json")).read_bytes())
+                self.assertEqual(stored["value"]["result"], result)
 
     def test_preflight_log_failure_preserves_observed_check_exit(self):
         from test_evidence_stream import r
@@ -854,6 +1037,12 @@ class RunnerTests(unittest.TestCase):
         git(self.project, "add", "bin/writer.exe")
         git(self.project, "commit", "-m", "Capture fixed native writer")
         self.protocol(lambda p: p.update(command=["bin/writer.exe", "/d", "/c", "write-result.cmd", "{result}"]))
+        config = {"required_runs": 1, "result_fixture": None, "checks": [{"name": "local writer", "timeout_seconds": 5,
+                  "command": ["bin/writer.exe", "/d", "/c", "write-result.cmd", ".research/check-result.json"]}]}
+        (self.project / ".research/preflight.json").write_text(json.dumps(config), encoding="utf-8")
+        checked = self.invoke("preflight", "--run-checks", expected=0)
+        self.assertTrue(checked["ready"], checked)
+        self.assertEqual(json.loads((self.project / ".research/check-result.json").read_bytes()), {"metrics": {"mse": 1}})
         run_id = self.prepare("relative-native-writer")
         completed = subprocess.run([sys.executable, str(RUNNER), "run", "--project", str(self.project), "--id", run_id],
                                    cwd=self.temporary.name, capture_output=True, text=True, encoding="utf-8", timeout=30)
@@ -862,6 +1051,23 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((result["status"], result["exit_code"]), ("completed", 0))
         self.assertEqual(result["evidence"]["metrics"], {"mse": 1})
         self.assertEqual(command(self.project, "inspect")["launch_claims_used"], 1)
+
+    def test_unavailable_preflight_check_keeps_first_result_and_blocks_prepare(self):
+        checks = [{"name": name, "command": argv, "timeout_seconds": 5} for name, argv in
+                  (("first", ["{python}", "-c", "print('ready')"]), ("missing", ["./bin/absent"]),
+                   ("later", ["{python}", "-c", "pass"]))]
+        config = {"required_runs": 1, "result_fixture": None, "checks": checks}
+        (self.project / ".research/preflight.json").write_text(json.dumps(config), encoding="utf-8")
+        result = self.invoke("preflight", "--run-checks", expected=0)
+        self.assertFalse(result["ready"])
+        self.assertEqual(result["project_checks"], "failed")
+        first, missing = result["checks"]
+        self.assertEqual((first["status"], first["exit_code"]), ("passed", 0))
+        self.assertEqual((self.project / first["log"]).read_bytes().strip(), b"ready")
+        self.assertEqual((missing["name"], missing["status"], missing["exit_code"]), ("missing", "error", None))
+        self.assertNotIn("log", missing)
+        self.assertIn("preflight", self.invoke("prepare", "--label", "blocked", expected=2)["error"])
+        self.assertEqual(command(self.project, "inspect")["launch_claims_used"], 0)
 
     def test_concurrent_run_claims_enforce_single_launch_and_project_budget(self):
         for distinct in (False, True):
@@ -907,12 +1113,78 @@ class RunnerTests(unittest.TestCase):
     def test_data_changes_make_runs_incomparable(self):
         baseline = self.prepare("original-data")
         command(self.project, "run", "--id", baseline)
+        self.assertIn("frozen protocol", self.invoke("verify-result", "--id", baseline, expected=2)["error"])
         data = json.loads((self.project / "data.json").read_text(encoding="utf-8"))
         data["test"][0][1] += 1
         self.commit_file("data.json", json.dumps(data) + "\n")
         candidate = self.prepare("changed-data")
         command(self.project, "run", "--id", candidate)
         self.invoke("compare", "--baseline", baseline, "--candidate", candidate, expected=2)
+
+    def test_pinned_data_frozen_reference_and_resume(self):
+        pinned = hashlib.sha256((self.project / "data.json").read_bytes()).hexdigest()
+        ref = {"value": 20.5, "absolute_tolerance": 0.5, "unit": "squared response", "source": "fixed test oracle"}
+        self.protocol(lambda p: p.update(expected_data_sha256={"data.json": "0" * 64}, reference_result=ref))
+        failure = self.invoke("prepare", "--label", "wrong-data", expected=2)
+        self.assertIn("SHA-256 mismatch for data.json", failure["error"])
+        self.assertEqual(command(self.project, "inspect")["runs"], [])
+        first, = command(self.project, "reconcile")["runner"]["input_failures"]
+        self.assertIn(first["id"], failure["error"])
+        self.assertEqual(first["source_commit"], git(self.project, "rev-parse", "HEAD"))
+        self.assertIn(pinned, first["error"])
+        self.protocol(lambda p: p["expected_data_sha256"].update({"data.json": pinned}))
+        run_id = self.prepare("mean", "--hypothesis", "Mean MSE is 21")
+        completed = command(self.project, "run", "--id", run_id)
+        self.protocol(lambda p: p["reference_result"].update(value=0))
+        audit = command(self.project, "verify-result", "--id", run_id)
+        self.assertEqual((audit["observed"], audit["outcome"], audit["reference_result"]), (21, "within_tolerance", ref))
+        self.assertEqual(audit["result_sha256"], completed["evidence"]["result_sha256"])
+        state = command(self.project, "reconcile")["runner"]
+        self.assertEqual(state["budget"], {"max_runs": 4, "used": 1, "remaining": 3})
+        self.assertEqual(state["active_protocol"]["reference_result"]["value"], 0)
+        self.assertNotEqual(state["active_protocol"]["protocol_sha256"], audit["protocol_sha256"])
+        self.assertEqual(state["runs"][0]["data"][0]["sha256"], pinned)
+        self.assertEqual(state["runs"][0]["hypothesis"], "Mean MSE is 21")
+        self.assertEqual(state["runs"][0]["protocol_sha256"], audit["protocol_sha256"])
+        self.assertEqual(state["input_failures"], [first])
+        self.protocol(lambda p: p["reference_result"].update(absolute_tolerance=-1))
+        damaged = command(self.project, "reconcile")["runner"]
+        self.assertIsNone(damaged["active_protocol"])
+        self.assertIn("absolute_tolerance", damaged["protocol_issue"])
+        self.assertEqual(damaged["runs"], state["runs"])
+        self.assertIn("absolute_tolerance", self.invoke("prepare", "--label", "bad-ref", expected=2)["error"])
+        self.protocol(lambda p: p.update(question="\ud800", reference_result=ref))
+        damaged = command(self.project, "reconcile")["runner"]
+        self.assertIsNone(damaged["active_protocol"])
+        self.assertIn("surrogate", damaged["protocol_issue"].lower())
+        self.assertEqual(damaged["runs"], state["runs"])
+        (self.project / ".research/records/ledger.json").write_text("[]", encoding="utf-8")
+        partial = command(self.project, "reconcile")["runner"]
+        self.assertIsNone(partial["input_failures"])
+        self.assertIn("record ledger", partial["input_failure_issue"])
+        self.assertEqual(partial["runs"], state["runs"])
+
+    def test_decimal_tolerance_has_inclusive_endpoints(self):
+        self.protocol(lambda p: p.update(reference_result={"value": 0.3, "absolute_tolerance": 0.1,
+                                                          "unit": "response", "source": "decimal oracle"}))
+        for observed, outcome in ((0.4, "within_tolerance"), (0.4000000000000001, "outside_tolerance")):
+            with self.subTest(observed=observed):
+                result = json.dumps({"metrics": {"mse": observed}})
+                self.commit_file("evaluate.py", "import sys\nfrom pathlib import Path\n"
+                                 f"Path(sys.argv[-1]).write_text({result!r})\n")
+                run_id = self.prepare()
+                command(self.project, "run", "--id", run_id)
+                self.assertEqual(command(self.project, "verify-result", "--id", run_id)["outcome"], outcome)
+
+    def test_reference_comparison_keeps_large_integer_precision(self):
+        self.commit_file("evaluate.py", "import json, sys\nfrom pathlib import Path\n"
+                         "Path(sys.argv[-1]).write_text(json.dumps({'metrics': {'mse': 2**53 + 1}}))\n")
+        self.protocol(lambda p: p.update(reference_result={"value": float(2**53), "absolute_tolerance": 0.5,
+                                                          "unit": "count", "source": "integer oracle"}))
+        run_id = self.prepare()
+        command(self.project, "run", "--id", run_id)
+        result = command(self.project, "verify-result", "--id", run_id)
+        self.assertEqual((result["observed"], result["outcome"]), (2**53 + 1, "outside_tolerance"))
 
     def test_tampered_source_is_rejected_before_launch(self):
         run_id = self.prepare()
@@ -923,6 +1195,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(command(self.project, "inspect")["launch_claims_used"], 0)
 
     def test_changed_results_cannot_be_compared_as_original_evidence(self):
+        self.protocol(lambda p: p.update(reference_result={"value": 21, "absolute_tolerance": 0,
+                                                          "unit": "squared response", "source": "fixed baseline"}))
         baseline = self.prepare("baseline")
         candidate = self.prepare("replica", "--replicate")
         command(self.project, "run", "--id", baseline)
@@ -933,9 +1207,186 @@ class RunnerTests(unittest.TestCase):
         original_log = log.read_bytes()
         log.write_bytes(original_log + b"changed after completion")
         self.invoke("compare", "--baseline", baseline, "--candidate", candidate, expected=2)
+        self.assertIn("Log evidence changed", self.invoke("verify-result", "--id", candidate, expected=2)["error"])
         log.write_bytes(original_log)
         (self.run_path(candidate) / "result.json").write_text('{"metrics":{"mse":0}}\n', encoding="utf-8")
         self.invoke("compare", "--baseline", baseline, "--candidate", candidate, expected=2)
+        self.assertIn("Result evidence changed", self.invoke("verify-result", "--id", candidate, expected=2)["error"])
+
+    def test_completed_readers_preserve_result_metric_types(self):
+        self.protocol(lambda p: p.update(
+            metric={"name": "mse", "direction": "maximize", "min_improvement": 1},
+            reference_result={"value": 2**53, "absolute_tolerance": 0, "unit": "fixture units",
+                              "source": "integer oracle"},
+        ))
+        ids = []
+        for value in (float(2**53), 2**53 + 1):
+            payload = json.dumps({"metrics": {"mse": value}})
+            self.commit_file("evaluate.py", "import sys\nfrom pathlib import Path\n"
+                             f"Path(sys.argv[2]).write_text({payload!r}, encoding='utf-8')\n")
+            run_id = self.prepare("typed-metric")
+            command(self.project, "run", "--id", run_id)
+            ids.append(run_id)
+
+        verify = ("verify-result", "--id", ids[0])
+        compare = ("compare", "--baseline", ids[0], "--candidate", ids[1])
+        self.assertEqual(command(self.project, *verify)["outcome"], "within_tolerance")
+        self.assertIn("Mixed integer/float", self.invoke(*compare, expected=2)["error"])
+
+        path = self.run_path(ids[0]) / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        self.assertIs(type(manifest["evidence"]["metrics"]["mse"]), float)
+        manifest["evidence"]["metrics"]["mse"] = 2**53
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        for action in (verify, compare):
+            with self.subTest(action=action[0]):
+                self.assertIn("Result evidence changed", self.invoke(*action, expected=2)["error"])
+        integrity = command(self.project, "status")["artifact_integrity"]
+        self.assertEqual(integrity["experiment_artifacts"], "incomplete")
+
+    def test_completed_readers_bind_result_to_recorded_launch_claim(self):
+        self.protocol(lambda p: p.update(reference_result={"value": 0, "absolute_tolerance": 0,
+                                                           "unit": "squared response units", "source": "fixture"}))
+        baseline = self.prepare("baseline")
+        command(self.project, "run", "--id", baseline)
+        self.commit_file("model.json", '{"method":"linear"}\n')
+        candidate = self.prepare("candidate")
+        command(self.project, "run", "--id", candidate)
+        ledger_path = self.project / ".research/launches.json"
+        original = ledger_path.read_bytes()
+        ledger = json.loads(original)
+        compare = ("compare", "--baseline", baseline, "--candidate", candidate)
+        verify = ("verify-result", "--id", candidate)
+        self.assertEqual(command(self.project, *compare)["outcome"], "win")
+        self.assertEqual(command(self.project, *verify)["outcome"], "within_tolerance")
+
+        try:
+            for claim in (ledger["claims"][baseline], {}):
+                with self.subTest(claim=claim):
+                    ledger["claims"][candidate] = claim
+                    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+                    for action in (compare, verify):
+                        self.assertIn("does not match its recorded launch claim", self.invoke(*action, expected=2)["error"])
+                    detail = command(self.project, "inspect", "--id", candidate)
+                    self.assertEqual(detail["status"], "completed")
+                    self.assertTrue(detail["launch_claimed"])
+                    status = command(self.project, "status")
+                    self.assertEqual(status["execution"]["launch_claims_used"], 2)
+                    self.assertEqual(status["artifact_integrity"]["experiment_artifacts"], "incomplete")
+        finally:
+            ledger_path.write_bytes(original)
+        self.assertEqual(command(self.project, *compare)["outcome"], "win")
+        status = command(self.project, "status")
+        self.assertEqual(status["artifact_integrity"]["experiment_artifacts"], "verified")
+
+    def test_snapshot_binds_manifest_commit_to_git_archive(self):
+        self.protocol(lambda p: p.update(reference_result={"value": 0, "absolute_tolerance": 0,
+                                                           "unit": "squared response units", "source": "fixture"}))
+        baseline_commit = git(self.project, "rev-parse", "HEAD")
+        baseline = self.prepare("baseline")
+        command(self.project, "run", "--id", baseline)
+        self.commit_file("model.json", '{"method":"linear"}\n')
+        candidate = self.prepare("candidate")
+        command(self.project, "run", "--id", candidate)
+        pending = self.prepare("pending", "--replicate")
+        compare = ("compare", "--baseline", baseline, "--candidate", candidate)
+        verify = ("verify-result", "--id", candidate)
+        self.assertEqual(command(self.project, *compare)["outcome"], "win")
+        self.assertEqual(command(self.project, *verify)["outcome"], "within_tolerance")
+        self.assertEqual(command(self.project, "status")["artifact_integrity"]["experiment_artifacts"], "verified")
+
+        originals = {}
+        ledger = self.project / ".research/launches.json"
+        claims = ledger.read_bytes()
+        try:
+            for run_id in (candidate, pending):
+                path = self.run_path(run_id) / "manifest.json"
+                originals[path] = path.read_bytes()
+                manifest = json.loads(originals[path])
+                self.assertNotEqual(manifest["source"]["commit"], baseline_commit)
+                manifest["source"]["commit"] = baseline_commit
+                inputs = {key: manifest[key] for key in ("source", "protocol_sha256", "data", "environment")}
+                manifest["fingerprint"] = hashlib.sha256(
+                    json.dumps(inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                ).hexdigest()
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            mismatch = "Source archive commit does not match the run manifest"
+            for action in (compare, verify, ("run", "--id", pending)):
+                with self.subTest(action=action[0]):
+                    self.assertIn(mismatch, self.invoke(*action, expected=2)["error"])
+            status = command(self.project, "status")
+            self.assertEqual(status["artifact_integrity"]["experiment_artifacts"], "incomplete")
+            self.assertIn(mismatch, status["artifact_integrity"]["issues"])
+            self.assertEqual(command(self.project, "inspect", "--id", pending)["status"], "prepared")
+            self.assertEqual(ledger.read_bytes(), claims)
+        finally:
+            for path, raw in originals.items():
+                path.write_bytes(raw)
+
+        self.assertEqual(command(self.project, *compare)["outcome"], "win")
+        self.assertEqual(command(self.project, *verify)["outcome"], "within_tolerance")
+        self.assertEqual(command(self.project, "status")["artifact_integrity"]["experiment_artifacts"], "verified")
+
+
+    def test_completed_readers_recheck_frozen_reconciliation(self):
+        self.protocol(lambda p: p.update(reference_result={"value": 21, "absolute_tolerance": 0,
+                                                           "unit": "squared response units", "source": "fixture"}))
+        context, obligation = self.inherited_review()
+        self.disposition(context, "context")
+        self.verify_inherited(obligation)
+        baseline = self.prepare("reviewed-original")
+        old_run = command(self.project, "run", "--id", baseline)
+
+        protected = "Replacement calibration for the later synthetic source.\n"
+        self.commit_file("protected.txt", protected)
+        self.commit_file("model.json", '{"method":"linear"}\n')
+        (self.project / ".research/reference.txt").write_text(protected, encoding="utf-8")
+        self.verify_inherited(obligation)
+        candidate = self.prepare("reviewed-replacement")
+        later_run = command(self.project, "run", "--id", candidate)
+        self.assertNotEqual(old_run["reconciliation"], later_run["reconciliation"])
+
+        compare = ("compare", "--baseline", baseline, "--candidate", candidate)
+        verify = ("verify-result", "--id", baseline)
+        self.assertEqual(command(self.project, *compare)["outcome"], "win")
+        self.assertEqual(command(self.project, *verify)["outcome"], "within_tolerance")
+        self.assertEqual(command(self.project, "status")["artifact_integrity"]["experiment_artifacts"], "verified")
+
+        path = self.run_path(baseline) / "manifest.json"
+        original = path.read_bytes()
+        first = json.loads(original)
+        ledger = self.project / ".research/launches.json"
+        claims = ledger.read_bytes()
+        try:
+            # Both receipts are valid, but each observation belongs to its own archive.
+            wrong_source = dict(first, reconciliation=later_run["reconciliation"])
+            path.write_text(json.dumps(wrong_source), encoding="utf-8")
+            mismatch = "Reconciliation does not match prepared source: protected.txt"
+            for args in (compare, verify):
+                with self.subTest(action=args[0]):
+                    self.assertIn(mismatch, self.invoke(*args, expected=2)["error"])
+            integrity = command(self.project, "status")["artifact_integrity"]
+            self.assertEqual(integrity["experiment_artifacts"], "incomplete")
+            self.assertIn(mismatch, integrity["issues"])
+            self.assertEqual(command(self.project, "inspect", "--id", baseline)["status"], "completed")
+            self.assertEqual(ledger.read_bytes(), claims)
+        finally:
+            path.write_bytes(original)
+
+        self.assertEqual(command(self.project, *compare)["outcome"], "win")
+        self.assertEqual(command(self.project, *verify)["outcome"], "within_tolerance")
+        self.assertEqual(command(self.project, "status")["artifact_integrity"]["experiment_artifacts"], "verified")
+
+        # Older completed runs can lack the recorded entry receipt altogether.
+        legacy = {key: value for key, value in first.items() if key != "reconciliation"}
+        try:
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            self.assertEqual(command(self.project, *compare)["outcome"], "win")
+            self.assertEqual(command(self.project, *verify)["outcome"], "within_tolerance")
+        finally:
+            path.write_bytes(original)
+
 
     def test_completed_and_unresolved_claims_are_never_relaunched(self):
         run_id = self.prepare()
@@ -1118,6 +1569,8 @@ class DemoTests(unittest.TestCase):
             self.assertEqual(report["comparison"]["outcome"], "win")
             self.assertEqual(report["baseline"]["evidence"]["status"], "valid")
             self.assertEqual(report["candidate"]["evidence"]["status"], "valid")
+            self.assertEqual(report["reference_agreement"]["baseline"]["outcome"], "outside_tolerance")
+            self.assertEqual(report["reference_agreement"]["candidate"]["outcome"], "within_tolerance")
 
 
 class EvidenceTests(unittest.TestCase):
@@ -1993,6 +2446,23 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(self.invoke("check")["fresh"])
         self.native_readback(activation, "resolved-reader")
         self.assertTrue(self.invoke("check")["ready_to_close"])
+        protocol_path = self.project / ".research/protocol.json"
+        protocol = json.loads(protocol_path.read_bytes())
+        status_before = command(self.project, "status")["snapshot"]
+        protocol["metric"]["direction"] = "maximize"
+        protocol["comparability"]["paired"] = False
+        protocol_path.write_text(json.dumps(protocol), encoding="utf-8")
+        self.assertFalse(self.invoke("check")["fresh"])
+        self.invoke("close", expected=2)
+        changes = command(self.project, "status", "--since", status_before)["changes"]
+        self.assertIn("active_protocol_sha256", changes["artifact_integrity"])
+        updated = self.native_readback(activation, "protocol-reader")
+        self.assertEqual(updated["readback"]["snapshot"]["dependencies"]["active_protocol"], protocol)
+        protocol["comparability"]["paired"] = 0
+        protocol_path.write_text(json.dumps(protocol), encoding="utf-8")
+        self.assertFalse(self.invoke("check")["fresh"])
+        self.invoke("close", expected=2)
+        self.native_readback(activation, "typed-protocol-reader")
         self.invoke("close")
         closed_inventory = self.inventory()
         note.write_text("The inherited note changed after its readback.\n", encoding="utf-8")
@@ -2003,6 +2473,72 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.invoke("close", expected=2)["evidence"], changed)
         self.assertEqual(self.inventory(), closed_inventory)
         self.assertFalse((self.project / ".research/launches.json").exists())
+
+    def test_failed_preparation_invalidates_experiment_readback(self):
+        self.project = make_project(Path(self.temporary.name) / "pinned-experiment")
+        (self.project / "report.md").write_text("Pinned data check.\n", encoding="utf-8")
+        git(self.project, "add", "report.md")
+        git(self.project, "commit", "-m", "Register experiment report")
+        path = self.project / ".research/protocol.json"
+        protocol = json.loads(path.read_bytes())
+        protocol["expected_data_sha256"] = {"data.json": "0" * 64}
+        path.write_text(json.dumps(protocol), encoding="utf-8")
+        activation = self.activate("--experiment")
+        self.native_readback(activation, "before-prepare")
+        self.assertTrue(self.invoke("check")["ready_to_close"])
+        before = command(self.project, "status")["snapshot"]
+        failed = subprocess.run([sys.executable, str(RUNNER), "prepare", "--project", str(self.project),
+                                 "--label", "first-attempt"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(failed.returncode, 2, failed.stdout)
+        self.assertIn("SHA-256 mismatch for data.json", json.loads(failed.stderr)["error"])
+        receipt, = command(self.project, "reconcile")["runner"]["input_failures"]
+        self.assertIn(receipt["id"], json.loads(failed.stderr)["error"])
+        self.assertFalse(self.invoke("check")["fresh"])
+        self.invoke("close", expected=2)
+        changed = command(self.project, "status", "--since", before)["changes"]
+        self.assertEqual(changed["artifact_integrity"]["input_failure_ids"], [receipt["id"]])
+        refreshed = self.native_readback(activation, "after-prepare")
+        deps = refreshed["readback"]["snapshot"]["dependencies"]
+        self.assertEqual(deps["input_failures"], [receipt])
+        self.assertEqual(deps["runs"], [])
+        self.assertEqual(command(self.project, "inspect")["launch_claims_used"], 0)
+        self.assertTrue(self.invoke("check")["ready_to_close"])
+        self.invoke("close")
+
+    def test_native_experiment_readers_observe_only_published_records(self):
+        from contextlib import contextmanager
+        from test_evidence_stream import r
+
+        self.project = make_project(Path(self.temporary.name) / "publication")
+        (self.project / "report.md").write_text("Report with an attached experiment.\n", encoding="utf-8")
+        actual_lock, actual_entries = r.project_lock, r.record_entries
+        protected, observations = False, []
+
+        @contextmanager
+        def observe_lock(*args, **kwargs):
+            nonlocal protected
+            with actual_lock(*args, **kwargs):
+                protected = True
+                try:
+                    yield
+                finally:
+                    protected = False
+
+        def read_entries(*args, **kwargs):
+            observations.append(protected)
+            return actual_entries(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(r, "project_lock", observe_lock), \
+                mock.patch.object(r, "record_entries", side_effect=read_entries):
+            activation = r.evidence_action(r.argparse.Namespace(operation="activate", project=str(self.project),
+                artifact=["report.md"], public_web=False, experiment=True, record=None, transport="pages-v1"))
+            reads_at_activation = observations.copy()
+            self.native_readback(activation, "published")
+            observations.clear()
+            status = r.workflow_status(r.argparse.Namespace(project=str(self.project), since=None))
+        self.assertTrue(status["native_verification"]["ready_to_close"])
+        self.assertTrue(reads_at_activation and all(reads_at_activation), reads_at_activation)
+        self.assertTrue(observations and all(observations), observations)
 
 
 class FakeProcess:
