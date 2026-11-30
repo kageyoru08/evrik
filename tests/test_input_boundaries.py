@@ -819,7 +819,8 @@ class InputBoundaryTests(unittest.TestCase):
         runner = runpy.run_path(str(RUNNER), run_name="runner_under_test")
         globals_ = runner["preflight"].__globals__
         read_json, canonical = runner["read_json"], runner["canonical"]
-        storage = self.project / ".research"
+        # The CLI resolves its project root, including Windows short-name aliases.
+        storage = self.project.resolve() / ".research"
         path = storage / "preflight.json"
         config = {"checks": [{"name": "fixture check", "command": ["{python}", "-c", "print('checked')"],
                               "timeout_seconds": 5}], "required_runs": 1, "result_fixture": None}
