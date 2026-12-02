@@ -219,7 +219,7 @@ class InputBoundaryTests(unittest.TestCase):
         process = subprocess.Popen(
             [sys.executable, "-B", str(wrapper), "reconcile", "--project", str(self.project), "--unit", unit,
              "--disposition", "unresolved", "--rationale", "Controlled interrupted reclassification."],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=os.environ.copy(),
         )
         try:
             deadline = time.monotonic() + 10
@@ -278,7 +278,7 @@ class InputBoundaryTests(unittest.TestCase):
         processes = [subprocess.Popen(
             [sys.executable, "-B", str(RUNNER), "reconcile", "--project", str(self.project), "--unit", item["id"],
              "--disposition", "context" if index == 0 else "independent", "--rationale", f"Worker {index} source disposition."],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=os.environ.copy(),
         ) for index, item in enumerate(review["coverage"])]
         try:
             outputs = [process.communicate(timeout=20) for process in processes]
@@ -613,6 +613,7 @@ class InputBoundaryTests(unittest.TestCase):
                     hashed = subprocess.run(
                         ["git", "-C", str(self.project), "hash-object", "-w", "--stdin"],
                         input=str(self.canary), capture_output=True, text=True, encoding="utf-8", check=True,
+                        env=os.environ.copy(),
                     ).stdout.strip()
                 else:
                     hashed = git(self.project, "rev-parse", "HEAD")
@@ -756,7 +757,7 @@ class InputBoundaryTests(unittest.TestCase):
             with runner["project_lock"](storage):
                 proc = subprocess.Popen([sys.executable, "-X", "utf8", "-B", str(wrapper), "prepare",
                     "--project", str(project), "--label", "concurrent preflight"],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=os.environ.copy())
                 deadline = time.monotonic() + 10
                 while not reached.exists() and proc.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.01)
@@ -800,7 +801,7 @@ class InputBoundaryTests(unittest.TestCase):
         proc = subprocess.Popen(
             [sys.executable, "-X", "utf8", "-B", str(wrapper), "prepare", "--project", str(self.project),
              "--label", "controlled-change"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=os.environ.copy(),
         )
         try:
             deadline = time.monotonic() + 10

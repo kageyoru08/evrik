@@ -387,7 +387,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_non_git_compatibility_is_reported_before_setup(self):
         completed = subprocess.run([sys.executable, "-X", "utf8", "-B", str(RUNNER), "preflight", "--project", str(self.project)],
-                                   capture_output=True, text=True, encoding="utf-8", timeout=10)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=10, env=os.environ.copy())
         self.assertEqual(completed.returncode, 0, completed.stderr)
         status = json.loads(completed.stdout)
         self.assertFalse(status["git_compatible"])
@@ -397,7 +397,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_preflight_rejects_stale_pointer_and_accepts_a_fresh_recovery(self):
         def git(*args):
-            completed = subprocess.run(["git", "-C", str(self.project), *args], capture_output=True, text=True)
+            completed = subprocess.run(["git", "-C", str(self.project), *args], capture_output=True, text=True, env=os.environ.copy())
             self.assertEqual(completed.returncode, 0, completed.stderr)
         git("init", "-q")
         (self.project / ".gitignore").write_text(".research/\n", encoding="utf-8")
@@ -466,7 +466,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_interrupted_preflight_preserves_partial_failure_and_blocks_prepare(self):
         def git(*args):
-            completed = subprocess.run(["git", "-C", str(self.project), *args], capture_output=True)
+            completed = subprocess.run(["git", "-C", str(self.project), *args], capture_output=True, env=os.environ.copy())
             self.assertEqual(completed.returncode, 0, completed.stderr)
         git("init", "-q")
         (self.project / ".gitignore").write_text(".research/\n", encoding="utf-8")
@@ -511,7 +511,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_preflight_real_import_schema_budget_and_stale_candidate(self):
         def git(*args):
-            completed = subprocess.run(["git", "-C", str(self.project), *args], capture_output=True, text=True)
+            completed = subprocess.run(["git", "-C", str(self.project), *args], capture_output=True, text=True, env=os.environ.copy())
             self.assertEqual(completed.returncode, 0, completed.stderr)
         git("init", "-q")
         (self.project / ".gitignore").write_text(".research/\n", encoding="utf-8")
@@ -538,7 +538,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(ready["scientific_acceptance"], "not_automatically_assessed")
         receipt = r.check_preflight(self.project, self.storage)
         completed = subprocess.run([sys.executable, "-X", "utf8", "-B", str(RUNNER), "reconcile", "--project", str(self.project),
-                                    "--no-inherited-notes", "--rationale", "New synthetic fixture"], capture_output=True, timeout=10)
+                                    "--no-inherited-notes", "--rationale", "New synthetic fixture"], capture_output=True,
+                                   timeout=10, env=os.environ.copy())
         self.assertEqual(completed.returncode, 0, completed.stderr)
         prepared = r.prepare(self.project, self.storage, argparse.Namespace(label="preflight fixture", hypothesis="", replicate=False))
         directory, manifest = r.read_manifest(self.storage, prepared["id"])
@@ -586,7 +587,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_preflight_binds_the_configuration_and_fixture_bytes_it_reads(self):
         def git(*args):
-            completed = subprocess.run(["git", "-C", str(self.project), *args], capture_output=True, text=True)
+            completed = subprocess.run(["git", "-C", str(self.project), *args], capture_output=True, text=True, env=os.environ.copy())
             self.assertEqual(completed.returncode, 0, completed.stderr)
 
         git("init", "-q")

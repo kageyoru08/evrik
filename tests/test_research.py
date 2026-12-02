@@ -52,7 +52,7 @@ class RunnerTests(unittest.TestCase):
     def invoke(self, action, *args, expected):
         result = subprocess.run(
             [sys.executable, str(RUNNER), action, "--project", str(self.project), *args],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=30, env=os.environ.copy(),
         )
         self.assertEqual(result.returncode, expected, result.stderr or result.stdout)
         payload = json.loads(result.stderr if expected == 2 else result.stdout)
@@ -871,7 +871,7 @@ class RunnerTests(unittest.TestCase):
         def invoke_with_python_decoder(action, *args):
             return subprocess.run([sys.executable, "-c", adapter, str(RUNNER), action,
                                    "--project", str(self.project), *args],
-                                  capture_output=True, text=True, encoding="utf-8", timeout=30)
+                                  capture_output=True, text=True, encoding="utf-8", timeout=30, env=os.environ.copy())
         evaluator = ("import sys\nfrom pathlib import Path\nprint('nested writer completed')\n"
                      f"Path(sys.argv[2]).write_text({payload!r}, encoding='utf-8')\n")
         self.commit_file("evaluate.py", evaluator)
@@ -946,7 +946,8 @@ class RunnerTests(unittest.TestCase):
                 directory = self.run_path(run_id)
                 result = subprocess.run([sys.executable, "-c", adapter, str(RUNNER),
                                          str(directory / filename), fault, "run", "--project", str(self.project),
-                                         "--id", run_id], capture_output=True, text=True, encoding="utf-8", timeout=30)
+                                         "--id", run_id], capture_output=True, text=True, encoding="utf-8",
+                                        timeout=30, env=os.environ.copy())
                 stored = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
                 self.assertEqual((result.returncode, stored["status"], stored.get("exit_code")),
                                  (1, "failed" if exit_code else "completed", exit_code), result.stderr or result.stdout)
@@ -1045,7 +1046,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(json.loads((self.project / ".research/check-result.json").read_bytes()), {"metrics": {"mse": 1}})
         run_id = self.prepare("relative-native-writer")
         completed = subprocess.run([sys.executable, str(RUNNER), "run", "--project", str(self.project), "--id", run_id],
-                                   cwd=self.temporary.name, capture_output=True, text=True, encoding="utf-8", timeout=30)
+                                   cwd=self.temporary.name, capture_output=True, text=True, encoding="utf-8",
+                                   timeout=30, env=os.environ.copy())
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
         result = json.loads(completed.stdout)
         self.assertEqual((result["status"], result["exit_code"]), ("completed", 0))
@@ -1087,7 +1089,7 @@ class RunnerTests(unittest.TestCase):
                 second = self.prepare("second", "--replicate") if distinct else first
                 processes = [subprocess.Popen(
                     [sys.executable, str(RUNNER), "run", "--project", str(self.project), "--id", run_id],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=os.environ.copy(),
                 ) for run_id in (first, second)]
                 try:
                     outputs = [process.communicate(timeout=15) for process in processes]
@@ -1559,7 +1561,7 @@ class DemoTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="evrik-demo-test-") as temporary:
             result = subprocess.run(
                 [sys.executable, str(ROOT / "examples/run_demo.py"), "--workspace", str(Path(temporary) / "demo")],
-                capture_output=True, text=True, timeout=45,
+                capture_output=True, text=True, timeout=45, env=os.environ.copy(),
             )
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
             output = json.loads(result.stdout)
@@ -2488,7 +2490,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(self.invoke("check")["ready_to_close"])
         before = command(self.project, "status")["snapshot"]
         failed = subprocess.run([sys.executable, str(RUNNER), "prepare", "--project", str(self.project),
-                                 "--label", "first-attempt"], capture_output=True, text=True, timeout=30)
+                                 "--label", "first-attempt"], capture_output=True, text=True, timeout=30, env=os.environ.copy())
         self.assertEqual(failed.returncode, 2, failed.stdout)
         self.assertIn("SHA-256 mismatch for data.json", json.loads(failed.stderr)["error"])
         receipt, = command(self.project, "reconcile")["runner"]["input_failures"]
