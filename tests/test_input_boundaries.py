@@ -40,6 +40,16 @@ def identity(value):
     return hashlib.sha256(raw).hexdigest()
 
 
+class DemoEnvironmentTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows child environment handling")
+    def test_demo_git_preserves_restored_empty_config_value(self):
+        with patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="evrik.fixture",
+                        GIT_CONFIG_VALUE_0=""):
+            with patch.dict(os.environ, EVRIK_FIXTURE_TEMP="during setup"):
+                pass
+            self.assertEqual(git(ROOT, "config", "--get", "evrik.fixture"), "")
+
+
 class InputBoundaryTests(unittest.TestCase):
     def setUp(self):
         utf8 = patch.dict(os.environ, PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")

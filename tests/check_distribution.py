@@ -52,6 +52,7 @@ BASELINE = "d27a243e52effcdee344a5adb03f614554bee608"
 # Public snapshots with the same historical package version and different skill bytes.
 REFRESH_FROM = "d654206ae9555ba5b499bac142e83fa1c7abb577"
 REFRESH_TO = "5297738ebc45c7730f47c21af0e35b9698301cff"
+ORIGINAL_001 = "d74550902f5b8f9aaabc5ad7ebe66636fc6a8512"
 MARKETPLACE = ".agents/plugins/marketplace.json"
 REPO_FILES = {PLUGIN + name for name in PLUGIN_FILES} | {
     MARKETPLACE, ".gitattributes", ".gitignore", ".github/workflows/ci.yml",
@@ -392,7 +393,9 @@ def native_checks(repo, commit, files, args, report, work):
                 return bool(value.get("errors") or value.get("error")) or any(errors(item) for item in value.values())
             return isinstance(value, list) and any(errors(item) for item in value)
         succeeded = result.returncode == 0 and response is not None and not errors(response)
-        require(succeeded == expected_success, f"Unexpected native command outcome: {entry}")
+        entry["succeeded"] = succeeded
+        if expected_success is not None:
+            require(succeeded == expected_success, f"Unexpected native command outcome: {entry}")
         return response
     canary = work / "canary-marketplace"
     (canary / ".agents/plugins").mkdir(parents=True)
@@ -452,17 +455,32 @@ def native_checks(repo, commit, files, args, report, work):
         native["states"][label] = {"installed_sha256": observed, "config": config,
                                     "marketplace_root": str(marketplace_root), "marketplace_commit": snapshot_commit,
                                     "canary_sha256": preserved_canary, "project_sha256": preserved_project}
+    def reregister(source, *ref):
+        command("plugin", "remove", PLUGIN_ID)
+        command("plugin", "marketplace", "remove", "evrik")
+        added = command("plugin", "marketplace", "add", source, *ref)
+        command("plugin", "add", PLUGIN_ID)
+        return Path(added["installedRoot"]).resolve()
     if args.public_source:
         added = command("plugin", "marketplace", "add", args.public_source, "--ref", commit)
         marketplace_root = Path(added["installedRoot"]).resolve()
-        command("plugin", "add", "evrik@evrik")
-        state("public-installed-B", payload(files))
-        native["loader"] = load_at("public-B", payload(files))
-        state("public-loaded-B", payload(files))
+        command("plugin", "add", PLUGIN_ID)
+        new = payload(files)
+        state("public-installed-B", new)
+        native["loader"] = load_at("public-B", new)
+        state("public-loaded-B", new)
+        if args.public_default:
+            marketplace_root = reregister(args.public_source)
+            load_at("public-default-B", new)
+            state("public-default-B", new)
         return
     baseline, old_files = committed_files(repo, args.baseline)
     old = payload(old_files, f"plugins/{LEGACY_NAME}/", expected_files=LEGACY_PLUGIN_FILES)
     new = payload(files)
+    original_commit, original_files = committed_files(repo, ORIGINAL_001)
+    original = payload(original_files)
+    require(json.loads(original[".codex-plugin/plugin.json"])["version"] == VERSION and original != new,
+            "The replacement must differ from the original 0.0.1 plugin payload")
     require(json.loads(old[".codex-plugin/plugin.json"])["version"] == "1.0.0", "Baseline version differs")
     require(json.loads(old[".codex-plugin/plugin.json"])["name"] == LEGACY_NAME, "Baseline identity differs")
     require(baseline != commit and hashes(old) != hashes(new), "Historical and candidate packages must differ")
@@ -514,8 +532,20 @@ def native_checks(repo, commit, files, args, report, work):
     command("plugin", "marketplace", "upgrade", "evrik")
     state("same-version-refresh", historical, refresh_target, historical_cache)
     load_at("same-version-refresh", historical, historical_cache)
-    run(["git", "--git-dir", origin, "update-ref", "refs/heads/main", commit], env=env)
+    run(["git", "--git-dir", origin, "update-ref", "refs/heads/main", original_commit], env=env)
     command("plugin", "marketplace", "upgrade", "evrik")
+    state("original-001", original, original_commit)
+    load_at("original-001", original)
+    run(["git", "--git-dir", origin, "update-ref", "refs/heads/main", commit], env=env)
+    command("plugin", "marketplace", "upgrade", "evrik", expected_success=None)
+    first_upgrade = native["commands"][-1]
+    snapshot_after = git(marketplace_root, "rev-parse", "HEAD").decode().strip()
+    installed_after = disk_hashes(installed)
+    if not first_upgrade["succeeded"] or snapshot_after != commit or installed_after != hashes(new):
+        require(snapshot_after in {original_commit, commit}, "Refresh selected an unexpected snapshot")
+        retained = original if installed_after == hashes(original) else new
+        state("default-upgrade-before-recovery", retained, snapshot_after)
+        marketplace_root = reregister(source)
     state("refreshed-B", new)
     native["loader"] = load_at("refreshed-B", new)
     state("loaded-B", new)
@@ -536,6 +566,17 @@ def native_checks(repo, commit, files, args, report, work):
     state("reinstalled-B", new)
     native["reinstalled_loader"] = load_at("reinstalled-B", new)
     state("reinstalled-loaded-B", new)
+    marketplace_root = reregister(source, "--ref", original_commit)
+    state("old-sha-pin", original, original_commit)
+    load_at("old-sha-pin", original)
+    command("plugin", "marketplace", "upgrade", "evrik")
+    state("upgrade-retained-old-sha-pin", original, original_commit)
+    marketplace_root = reregister(source, "--ref", commit)
+    load_at("explicit-new-sha-pin", new)
+    state("explicit-new-sha-pin", new)
+    marketplace_root = reregister(source)
+    load_at("reregistered-default-B", new)
+    state("reregistered-default-B", new)
 
 
 def main():
@@ -547,6 +588,7 @@ def main():
     parser.add_argument("--baseline", default=BASELINE)
     parser.add_argument("--codex", help="Installed native Codex executable (default: resolve official npm installation)")
     parser.add_argument("--public-source", help="Optional public marketplace install check instead of the local lifecycle; use only after publication")
+    parser.add_argument("--public-default", action="store_true", help="Also verify the public default branch serves the audited commit")
     args = parser.parse_args()
     repo, work = args.repo.resolve(), args.work_dir.resolve()
     require(not work.is_relative_to(repo), "Evidence/scratch directory must be outside the source repository")
@@ -554,6 +596,7 @@ def main():
     report = {"status": "running", "host": platform.platform(), "python": sys.version,
               "git": run(["git", "--version"]).stdout.decode().strip()}
     try:
+        require(not args.public_default or args.public_source, "--public-default requires --public-source")
         commit, files = audit_package(repo, args.revision, report, work)
         if args.native:
             native_checks(repo, commit, files, args, report, work)

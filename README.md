@@ -19,7 +19,7 @@ Open a new Codex chat and select Evrik or invoke `$research`. Review the two opt
 
 > Use $research to read this note and its cited sources. Which conclusion is best supported, and what evidence would change it?
 
-The GitHub marketplace address is `kageyoru08/evrik`. Its default branch supplies the revision published there. Check the manifest version and Git commit when choosing a build. [Plugin manifest](plugins/evrik/.codex-plugin/plugin.json)
+The GitHub marketplace address is `kageyoru08/evrik`. Its default branch supplies the revision published there. If you already have 0.0.1, check the marketplace commit and installed file to identify your edition. The migration instructions cover default-branch installs, commit pins and rollback. [Change installations](docs/usage.md#change-installations) · [Plugin manifest](plugins/evrik/.codex-plugin/plugin.json)
 
 ## Try the runner
 

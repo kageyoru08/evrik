@@ -94,6 +94,10 @@ Prefer correcting or revising the existing active scope over creating another
 generation for bookkeeping. This does not reopen an already closed activation.
 
 Identify the loaded revision by its handler SHA-256 and payload hashes.
+When two editions share a version, resolve the Git commit at the marketplace
+root from `codex plugin marketplace list --json`. Compare the installed
+handler and the relevant reference files in the loaded skill against that
+commit. Record any mismatch before attributing a receipt to the new edition.
 Start a fresh native task after a payload refresh and verify
 skill/hook discovery; an existing chat can retain old instructions.
 Activation records intent and exact deliverable paths. Native hooks must also

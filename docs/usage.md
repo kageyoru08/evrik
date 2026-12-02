@@ -10,7 +10,27 @@ Literature work can use local files and anonymous public sources without Git or 
 
 ## Change installations
 
-For an existing Git marketplace installation, use `codex plugin marketplace upgrade evrik --json` to refresh from its configured source. Check the reported outcome and start a new chat to load the updated skill. To move from the historical package identifier, run `codex plugin remove research-lab@research-lab --json` and `codex plugin marketplace remove research-lab --json`, then install from the intended Evrik checkout as described in the README. Project evidence lives in the project's own `.research/` directory.
+Two editions can share version 0.0.1. Get the intended full commit and ZIP SHA-256 from the [release notes](https://github.com/kageyoru08/evrik/releases/tag/v0.0.1). For an existing installation that follows the GitHub default branch, run `codex plugin marketplace upgrade evrik --json`.
+
+Run `codex plugin marketplace list --json` and find the `root` of the Evrik marketplace. Compare `git -C "MARKETPLACE_ROOT" rev-parse HEAD` with the intended commit. Then check a file that differs between the two editions. Run the commands below after substituting the marketplace root and the installed plugin directory from the active Codex profile (normally `plugins/cache/evrik/evrik/0.0.1` under the Codex home). The two Git blob IDs must agree.
+
+```sh
+git -C "MARKETPLACE_ROOT" rev-parse HEAD:plugins/evrik/skills/research/references/evidence.md
+git hash-object --no-filters "INSTALLED_PLUGIN_DIR/skills/research/references/evidence.md"
+```
+
+An installation pinned to the November 30 commit keeps that edition during refresh. To select a different pin, or to recover a stale snapshot or cache, first confirm the intended source is reachable and retain the previous full commit for recovery. Re-register Evrik in the same profile, replacing `FULL_COMMIT` with the desired SHA. Omit `--ref FULL_COMMIT` to follow the default branch. If the origin is unavailable, keep the installed copy and retry after access returns.
+
+```sh
+codex plugin remove evrik@evrik --json
+codex plugin marketplace remove evrik --json
+codex plugin marketplace add https://github.com/kageyoru08/evrik.git --ref FULL_COMMIT --json
+codex plugin add evrik@evrik --json
+```
+
+Repeat the commit and blob checks. Start a fresh Codex chat, select `$research`, and review the optional hooks in `/hooks`. The same sequence with the saved November 30 SHA restores the original edition. A clone with an existing local `v0.0.1` tag can check the published ref via `git ls-remote https://github.com/kageyoru08/evrik.git refs/tags/v0.0.1` while retaining its local tag. Project evidence stays in the project's own `.research/` directory.
+
+For the historical package identifier, run `codex plugin remove research-lab@research-lab --json` and `codex plugin marketplace remove research-lab --json`, then install from the intended Evrik checkout as described in the README.
 
 ## Try the local experiment
 

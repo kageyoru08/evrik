@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -13,11 +14,13 @@ RUNNER = ROOT / "plugins/evrik/skills/research/scripts/research.py"
 
 
 def git(project: Path, *args: str) -> str:
-    return subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True, text=True, encoding="utf-8").stdout.strip()
+    return subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True,
+                          text=True, encoding="utf-8", env=os.environ.copy()).stdout.strip()
 
 
 def command(project: Path, operation: str, *args: str) -> dict:
-    proc = subprocess.run([sys.executable, str(RUNNER), operation, "--project", str(project), *args], capture_output=True, text=True)
+    proc = subprocess.run([sys.executable, str(RUNNER), operation, "--project", str(project), *args],
+                          capture_output=True, text=True, env=os.environ.copy())
     if proc.returncode:
         raise RuntimeError(f"{operation}: {proc.stderr or proc.stdout}")
     return json.loads(proc.stdout)
